@@ -363,7 +363,7 @@ def finalize(
     :type CHECK_NAN: bool
 
     :return row_scale: final scaling factors per row of shape [TILE_M]
-    :return lse: final logsumexp values per row of shape [TILE_M]
+    :return rLSE: final logsumexp values per row of shape [TILE_M]
     """
     # if row_sum is zero or nan, set it to 1 to avoid division by zero
     if CHECK_NAN:
