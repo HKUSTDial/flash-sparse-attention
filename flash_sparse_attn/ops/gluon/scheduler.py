@@ -335,12 +335,15 @@ class AttnFwdConfig:
     copy_q_layout: gl.constexpr
     copy_k_layout: gl.constexpr
     copy_v_layout: gl.constexpr
+    copy_o_layout: gl.constexpr
     copy_q_row_layout: gl.constexpr
     copy_q_col_layout: gl.constexpr
     copy_k_row_layout: gl.constexpr
     copy_k_col_layout: gl.constexpr
     copy_v_row_layout: gl.constexpr
     copy_v_col_layout: gl.constexpr
+    copy_o_row_layout: gl.constexpr
+    copy_o_col_layout: gl.constexpr
     mma_s_layout: gl.constexpr
     mma_o_layout: gl.constexpr
     mma_s_row_layout: gl.constexpr
@@ -388,12 +391,15 @@ class AttnFwdConfig:
         copy_q_layout,
         copy_k_layout,
         copy_v_layout,
+        copy_o_layout,
         copy_q_row_layout,
         copy_q_col_layout,
         copy_k_row_layout,
         copy_k_col_layout,
         copy_v_row_layout,
         copy_v_col_layout,
+        copy_o_row_layout,
+        copy_o_col_layout,
         mma_s_layout,
         mma_o_layout,
         mma_s_row_layout,
@@ -438,12 +444,15 @@ class AttnFwdConfig:
         self.copy_q_layout = gl.constexpr(copy_q_layout)
         self.copy_k_layout = gl.constexpr(copy_k_layout)
         self.copy_v_layout = gl.constexpr(copy_v_layout)
+        self.copy_o_layout = gl.constexpr(copy_o_layout)
         self.copy_q_row_layout = gl.constexpr(copy_q_row_layout)
         self.copy_q_col_layout = gl.constexpr(copy_q_col_layout)
         self.copy_k_row_layout = gl.constexpr(copy_k_row_layout)
         self.copy_k_col_layout = gl.constexpr(copy_k_col_layout)
         self.copy_v_row_layout = gl.constexpr(copy_v_row_layout)
         self.copy_v_col_layout = gl.constexpr(copy_v_col_layout)
+        self.copy_o_row_layout = gl.constexpr(copy_o_row_layout)
+        self.copy_o_col_layout = gl.constexpr(copy_o_col_layout)
         self.mma_s_layout = gl.constexpr(mma_s_layout)
         self.mma_o_layout = gl.constexpr(mma_o_layout)
         self.mma_s_row_layout = gl.constexpr(mma_s_row_layout)
@@ -492,6 +501,7 @@ class AttnFwdConfig:
         copy_q_layout: gl.constexpr = None,
         copy_k_layout: gl.constexpr = None,
         copy_v_layout: gl.constexpr = None,
+        copy_o_layout: gl.constexpr = None,
         mma_s_layout: gl.constexpr = None,
         mma_o_layout: gl.constexpr = None,
         PACK_GQA: gl.constexpr = False,
@@ -561,6 +571,8 @@ class AttnFwdConfig:
         :type copy_k_layout: layout
         :param copy_v_layout: layout for V copy operations
         :type copy_v_layout: layout
+        :param copy_o_layout: layout for O copy operations
+        :type copy_o_layout: layout
         :param mma_s_layout: layout for S MMA operations
         :type mma_s_layout: layout
         :param mma_o_layout: layout for O MMA operations
@@ -598,16 +610,42 @@ class AttnFwdConfig:
 
         :return: attention forward configuration for the current program
         """
-        copy_q_row_layout: gl.constexpr = gl.SliceLayout(1, copy_q_layout)
-        copy_q_col_layout: gl.constexpr = gl.SliceLayout(0, copy_q_layout)
-        copy_k_row_layout: gl.constexpr = gl.SliceLayout(1, copy_k_layout)
-        copy_k_col_layout: gl.constexpr = gl.SliceLayout(0, copy_k_layout)
-        copy_v_row_layout: gl.constexpr = gl.SliceLayout(1, copy_v_layout)
-        copy_v_col_layout: gl.constexpr = gl.SliceLayout(0, copy_v_layout)
-        mma_s_row_layout: gl.constexpr = gl.SliceLayout(1, mma_s_layout)
-        mma_s_col_layout: gl.constexpr = gl.SliceLayout(0, mma_s_layout)
-        mma_o_row_layout: gl.constexpr = gl.SliceLayout(1, mma_o_layout)
-        mma_o_col_layout: gl.constexpr = gl.SliceLayout(0, mma_o_layout)
+        copy_q_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_q_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_k_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_k_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_v_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_v_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_o_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_o_layout) if copy_o_layout is not None else None
+        )
+        copy_o_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_o_layout) if copy_o_layout is not None else None
+        )
+        mma_s_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_s_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_o_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_o_layout) if mma_o_layout is not None else None
+        )
+        mma_o_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_o_layout) if mma_o_layout is not None else None
+        )
 
         # Get seqlen info for this batch
         (
@@ -666,12 +704,15 @@ class AttnFwdConfig:
             copy_q_layout,
             copy_k_layout,
             copy_v_layout,
+            copy_o_layout,
             copy_q_row_layout,
             copy_q_col_layout,
             copy_k_row_layout,
             copy_k_col_layout,
             copy_v_row_layout,
             copy_v_col_layout,
+            copy_o_row_layout,
+            copy_o_col_layout,
             mma_s_layout,
             mma_o_layout,
             mma_s_row_layout,
@@ -761,6 +802,22 @@ class AttnFwdConfig:
         return gl.arange(0, self.TILE_K, self.copy_v_col_layout)
 
     @gluon.jit
+    def copy_o_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_o_row_layout)
+
+    @gluon.jit
+    def copy_o_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_o_col_layout)
+
+    @gluon.jit
+    def copy_o_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_o_row_layout)
+
+    @gluon.jit
+    def copy_o_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_o_col_layout)
+
+    @gluon.jit
     def mma_s_row_m_offs(self):
         return gl.arange(0, self.TILE_M, self.mma_s_row_layout)
 
@@ -821,6 +878,8 @@ class AttnBwdConfig:
     copy_k_layout: gl.constexpr
     copy_v_layout: gl.constexpr
     copy_do_layout: gl.constexpr
+    copy_dk_layout: gl.constexpr
+    copy_dv_layout: gl.constexpr
     copy_q_row_layout: gl.constexpr
     copy_q_col_layout: gl.constexpr
     copy_k_row_layout: gl.constexpr
@@ -829,6 +888,10 @@ class AttnBwdConfig:
     copy_v_col_layout: gl.constexpr
     copy_do_row_layout: gl.constexpr
     copy_do_col_layout: gl.constexpr
+    copy_dk_row_layout: gl.constexpr
+    copy_dk_col_layout: gl.constexpr
+    copy_dv_row_layout: gl.constexpr
+    copy_dv_col_layout: gl.constexpr
     mma_s_layout: gl.constexpr
     mma_dp_layout: gl.constexpr
     mma_dq_layout: gl.constexpr
@@ -887,6 +950,8 @@ class AttnBwdConfig:
         copy_k_layout,
         copy_v_layout,
         copy_do_layout,
+        copy_dk_layout,
+        copy_dv_layout,
         copy_q_row_layout,
         copy_q_col_layout,
         copy_k_row_layout,
@@ -895,6 +960,10 @@ class AttnBwdConfig:
         copy_v_col_layout,
         copy_do_row_layout,
         copy_do_col_layout,
+        copy_dk_row_layout,
+        copy_dk_col_layout,
+        copy_dv_row_layout,
+        copy_dv_col_layout,
         mma_s_layout,
         mma_dp_layout,
         mma_dq_layout,
@@ -949,6 +1018,8 @@ class AttnBwdConfig:
         self.copy_q_layout = gl.constexpr(copy_q_layout)
         self.copy_k_layout = gl.constexpr(copy_k_layout)
         self.copy_v_layout = gl.constexpr(copy_v_layout)
+        self.copy_dk_layout = gl.constexpr(copy_dk_layout)
+        self.copy_dv_layout = gl.constexpr(copy_dv_layout)
         self.copy_do_layout = gl.constexpr(copy_do_layout)
         self.copy_q_row_layout = gl.constexpr(copy_q_row_layout)
         self.copy_q_col_layout = gl.constexpr(copy_q_col_layout)
@@ -958,6 +1029,10 @@ class AttnBwdConfig:
         self.copy_v_col_layout = gl.constexpr(copy_v_col_layout)
         self.copy_do_row_layout = gl.constexpr(copy_do_row_layout)
         self.copy_do_col_layout = gl.constexpr(copy_do_col_layout)
+        self.copy_dk_row_layout = gl.constexpr(copy_dk_row_layout)
+        self.copy_dk_col_layout = gl.constexpr(copy_dk_col_layout)
+        self.copy_dv_row_layout = gl.constexpr(copy_dv_row_layout)
+        self.copy_dv_col_layout = gl.constexpr(copy_dv_col_layout)
         self.mma_s_layout = gl.constexpr(mma_s_layout)
         self.mma_dp_layout = gl.constexpr(mma_dp_layout)
         self.mma_dq_layout = gl.constexpr(mma_dq_layout)
@@ -1015,6 +1090,8 @@ class AttnBwdConfig:
         copy_k_layout: gl.constexpr = None,
         copy_v_layout: gl.constexpr = None,
         copy_do_layout: gl.constexpr = None,
+        copy_dk_layout: gl.constexpr = None,
+        copy_dv_layout: gl.constexpr = None,
         mma_s_layout: gl.constexpr = None,
         mma_dp_layout: gl.constexpr = None,
         mma_dq_layout: gl.constexpr = None,
@@ -1088,6 +1165,10 @@ class AttnBwdConfig:
         :type copy_v_layout: layout
         :param copy_do_layout: layout for dO copy operations
         :type copy_do_layout: layout
+        :param copy_dk_layout: layout for dK copy operations
+        :type copy_dk_layout: layout
+        :param copy_dv_layout: layout for dV copy operations
+        :type copy_dv_layout: layout
         :param mma_s_layout: layout for S MMA operations
         :type mma_s_layout: layout
         :param mma_dp_layout: layout for dP MMA operations
@@ -1129,24 +1210,72 @@ class AttnBwdConfig:
 
         :return: attention backward configuration for the current program
         """
-        copy_q_row_layout: gl.constexpr = gl.SliceLayout(1, copy_q_layout)
-        copy_q_col_layout: gl.constexpr = gl.SliceLayout(0, copy_q_layout)
-        copy_k_row_layout: gl.constexpr = gl.SliceLayout(1, copy_k_layout)
-        copy_k_col_layout: gl.constexpr = gl.SliceLayout(0, copy_k_layout)
-        copy_v_row_layout: gl.constexpr = gl.SliceLayout(1, copy_v_layout)
-        copy_v_col_layout: gl.constexpr = gl.SliceLayout(0, copy_v_layout)
-        copy_do_row_layout: gl.constexpr = gl.SliceLayout(1, copy_do_layout)
-        copy_do_col_layout: gl.constexpr = gl.SliceLayout(0, copy_do_layout)
-        mma_s_row_layout: gl.constexpr = gl.SliceLayout(1, mma_s_layout)
-        mma_s_col_layout: gl.constexpr = gl.SliceLayout(0, mma_s_layout)
-        mma_dp_row_layout: gl.constexpr = gl.SliceLayout(1, mma_dp_layout)
-        mma_dp_col_layout: gl.constexpr = gl.SliceLayout(0, mma_dp_layout)
-        mma_dq_row_layout: gl.constexpr = gl.SliceLayout(1, mma_dq_layout)
-        mma_dq_col_layout: gl.constexpr = gl.SliceLayout(0, mma_dq_layout)
-        mma_dk_row_layout: gl.constexpr = gl.SliceLayout(1, mma_dk_layout)
-        mma_dk_col_layout: gl.constexpr = gl.SliceLayout(0, mma_dk_layout)
-        mma_dv_row_layout: gl.constexpr = gl.SliceLayout(1, mma_dv_layout)
-        mma_dv_col_layout: gl.constexpr = gl.SliceLayout(0, mma_dv_layout)
+        copy_q_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_q_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_k_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_k_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_v_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_v_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_do_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_do_layout) if copy_do_layout is not None else None
+        )
+        copy_do_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_do_layout) if copy_do_layout is not None else None
+        )
+        copy_dk_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_dk_layout) if copy_dk_layout is not None else None
+        )
+        copy_dk_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_dk_layout) if copy_dk_layout is not None else None
+        )
+        copy_dv_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_dv_layout) if copy_dv_layout is not None else None
+        )
+        copy_dv_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_dv_layout) if copy_dv_layout is not None else None
+        )
+        mma_s_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_s_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_dp_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dp_layout) if mma_dp_layout is not None else None
+        )
+        mma_dp_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dp_layout) if mma_dp_layout is not None else None
+        )
+        mma_dq_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dq_layout) if mma_dq_layout is not None else None
+        )
+        mma_dq_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dq_layout) if mma_dq_layout is not None else None
+        )
+        mma_dk_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dk_layout) if mma_dk_layout is not None else None
+        )
+        mma_dk_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dk_layout) if mma_dk_layout is not None else None
+        )
+        mma_dv_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dv_layout) if mma_dv_layout is not None else None
+        )
+        mma_dv_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dv_layout) if mma_dv_layout is not None else None
+        )
 
         # Get seqlen info for this batch
         (
@@ -1208,6 +1337,8 @@ class AttnBwdConfig:
             copy_k_layout,
             copy_v_layout,
             copy_do_layout,
+            copy_dk_layout,
+            copy_dv_layout,
             copy_q_row_layout,
             copy_q_col_layout,
             copy_k_row_layout,
@@ -1216,6 +1347,10 @@ class AttnBwdConfig:
             copy_v_col_layout,
             copy_do_row_layout,
             copy_do_col_layout,
+            copy_dk_row_layout,
+            copy_dk_col_layout,
+            copy_dv_row_layout,
+            copy_dv_col_layout,
             mma_s_layout,
             mma_dp_layout,
             mma_dq_layout,
@@ -1330,6 +1465,38 @@ class AttnBwdConfig:
     @gluon.jit
     def copy_do_col_k_offs(self):
         return gl.arange(0, self.TILE_K, self.copy_do_col_layout)
+
+    @gluon.jit
+    def copy_dk_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dk_row_layout)
+
+    @gluon.jit
+    def copy_dk_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dk_col_layout)
+
+    @gluon.jit
+    def copy_dk_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dk_row_layout)
+
+    @gluon.jit
+    def copy_dk_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dk_col_layout)
+
+    @gluon.jit
+    def copy_dv_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dv_row_layout)
+
+    @gluon.jit
+    def copy_dv_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dv_col_layout)
+
+    @gluon.jit
+    def copy_dv_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dv_row_layout)
+
+    @gluon.jit
+    def copy_dv_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dv_col_layout)
 
     @gluon.jit
     def mma_s_row_m_offs(self):

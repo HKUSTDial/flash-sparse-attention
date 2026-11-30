@@ -255,6 +255,12 @@ def _fwd_sm80_kernel(
         warps_per_cta=[num_warps, 1],
         order=[1, 0],
     )
+    copy_o_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
     mma_s_layout: gl.constexpr = gl.NVMMADistributedLayout(
         version=[2, 0],
         warps_per_cta=[num_warps, 1],
@@ -305,6 +311,7 @@ def _fwd_sm80_kernel(
         copy_q_layout=copy_q_layout,
         copy_k_layout=copy_k_layout,
         copy_v_layout=copy_v_layout,
+        copy_o_layout=copy_o_layout,
         mma_s_layout=mma_s_layout,
         mma_o_layout=mma_o_layout,
         PACK_GQA=PACK_GQA,
@@ -363,7 +370,7 @@ def _fwd_sm80_kernel(
         empty_o = gl.zeros(
             [TILE_M, TILE_K],
             mOut.dtype.element_ty,
-            config.mma_o_layout if config.IS_SPLIT_KV else config.copy_q_layout,
+            config.mma_o_layout if config.IS_SPLIT_KV else config.copy_o_layout,
         )
         if not EVEN_M:
             pO = ptrs_sched.make_out_predicate(config)
@@ -730,18 +737,15 @@ def _fwd_sm80_kernel(
 
     # Store O
     if IS_SPLIT_KV:
-        if not EVEN_M:
-            pO = ptrs_sched.make_out_predicate(config)
-        gO = ptrs_sched.make_out_ptrs(config)
-        gl.store(gO, acc_O, mask=pO if not EVEN_M else None)
+        rO = acc_O
     else:
-        sQ.store(acc_O.to(mOut.dtype.element_ty))
+        sQ.store(acc_O.to(sQ.dtype))
         gl.barrier()
-        rO = sQ.load(copy_q_layout)
-        if not EVEN_M:
-            pO = ptrs_sched.make_out_predicate(config)
-        gO = ptrs_sched.make_out_ptrs(config)
-        gl.store(gO, rO, mask=pO if not EVEN_M else None)
+        rO = sQ.load(config.copy_o_layout)
+    if not EVEN_M:
+        pO = ptrs_sched.make_out_predicate(config)
+    gO = ptrs_sched.make_out_ptrs(config)
+    gl.store(gO, rO, mask=pO if not EVEN_M else None)
 
 
 def _flash_attn_forward_sm80(

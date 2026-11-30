@@ -821,7 +821,7 @@ def _fwd_consumer_sm90_kernel(
 
     # Finalize softmax
     row_sum = gl.convert_layout(gl.sum(row_sum_partial, 1), config.mma_s_row_layout)
-    row_scale, lse = softmax_sched.finalize(
+    row_scale, rLSE = softmax_sched.finalize(
         row_max,
         row_sum,
         IS_LOG2=config.IS_SPLIT_KV,
@@ -831,25 +831,22 @@ def _fwd_consumer_sm90_kernel(
     if not EVEN_M:
         pLSE = ptrs_sched.make_lse_predicate(config)
     gLSE = ptrs_sched.make_lse_ptrs(config)
-    gl.store(gLSE, lse, mask=pLSE if not EVEN_M else None)
+    gl.store(gLSE, rLSE, mask=pLSE if not EVEN_M else None)
 
     # Finalize rescale
     acc_O = softmax_sched.rescale_o(acc_O, row_scale)
 
     # Store O
     if config.IS_SPLIT_KV:
-        if not EVEN_M:
-            pO = ptrs_sched.make_out_predicate(config)
-        gO = ptrs_sched.make_out_ptrs(config)
-        gl.store(gO, acc_O, mask=pO if not EVEN_M else None)
+        rO = acc_O
     else:
         sQ.store(acc_O.to(sQ.dtype))
         gl.barrier()
-        rO = sQ.load(config.copy_q_layout)
-        if not EVEN_M:
-            pO = ptrs_sched.make_out_predicate(config)
-        gO = ptrs_sched.make_out_ptrs(config)
-        gl.store(gO, rO, mask=pO if not EVEN_M else None)
+        rO = sQ.load(config.copy_o_layout)
+    if not EVEN_M:
+        pO = ptrs_sched.make_out_predicate(config)
+    gO = ptrs_sched.make_out_ptrs(config)
+    gl.store(gO, rO, mask=pO if not EVEN_M else None)
 
 
 @triton.heuristics(
@@ -917,19 +914,7 @@ def _fwd_sm90_kernel(
     threads_per_row: gl.constexpr = copy_atom_k // elements_per_thread
     rows_per_warp: gl.constexpr = warp_size // threads_per_row
 
-    copy_q_layout: gl.constexpr = gl.BlockedLayout(
-        size_per_thread=[1, elements_per_thread],
-        threads_per_warp=[rows_per_warp, threads_per_row],
-        warps_per_cta=[num_warps, 1],
-        order=[1, 0],
-    )
-    copy_k_layout: gl.constexpr = gl.BlockedLayout(
-        size_per_thread=[1, elements_per_thread],
-        threads_per_warp=[rows_per_warp, threads_per_row],
-        warps_per_cta=[num_warps, 1],
-        order=[1, 0],
-    )
-    copy_v_layout: gl.constexpr = gl.BlockedLayout(
+    copy_o_layout: gl.constexpr = gl.BlockedLayout(
         size_per_thread=[1, elements_per_thread],
         threads_per_warp=[rows_per_warp, threads_per_row],
         warps_per_cta=[num_warps, 1],
@@ -982,9 +967,7 @@ def _fwd_sm90_kernel(
         seqused_k=mSeqUsedK,
         seqlen_q=seqlen_q,
         seqlen_k=seqlen_k,
-        copy_q_layout=copy_q_layout,
-        copy_k_layout=copy_k_layout,
-        copy_v_layout=copy_v_layout,
+        copy_o_layout=copy_o_layout,
         mma_s_layout=mma_s_layout,
         mma_o_layout=mma_o_layout,
         PACK_GQA=PACK_GQA,
@@ -1029,7 +1012,9 @@ def _fwd_sm90_kernel(
     # Early exit if no n_blocks to process
     if block_sched.is_empty():
         empty_o = gl.zeros(
-            [TILE_M, TILE_K], mOut.dtype.element_ty, mma_o_layout if IS_SPLIT_KV else copy_q_layout
+            [TILE_M, TILE_K],
+            mOut.dtype.element_ty,
+            mma_o_layout if IS_SPLIT_KV else config.copy_o_layout,
         )
         if not EVEN_M:
             pO = ptrs_sched.make_out_predicate(config)
