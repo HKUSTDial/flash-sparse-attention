@@ -374,6 +374,18 @@ def _bwd_sm80_kernel(
         warps_per_cta=[num_warps, 1],
         order=[1, 0],
     )
+    copy_dk_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
+    copy_dv_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
     mma_s_layout: gl.constexpr = gl.NVMMADistributedLayout(
         version=[2, 0],
         warps_per_cta=[num_warps // 2, 2],
@@ -439,6 +451,8 @@ def _bwd_sm80_kernel(
         copy_k_layout=copy_k_layout,
         copy_v_layout=copy_v_layout,
         copy_do_layout=copy_do_layout,
+        copy_dk_layout=copy_dk_layout,
+        copy_dv_layout=copy_dv_layout,
         mma_s_layout=mma_s_layout,
         mma_dp_layout=mma_dp_layout,
         mma_dq_layout=mma_dq_layout,
@@ -1101,7 +1115,6 @@ def _flash_attn_backward_sm80(
     batch_size, seqlen_q, num_heads_q, head_dim = q.shape
     _, seqlen_k, num_heads_kv, _ = k.shape
     softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / (head_dim**0.5)
-    softmax_threshold = softmax_threshold if softmax_threshold is not None else 1.0
     qhead_per_kvhead = num_heads_q // num_heads_kv
     if is_local and window_sizes is None:
         window_sizes = window_sizes_heuristic(seqlen_k, num_heads_kv, device)
@@ -1322,7 +1335,6 @@ def _flash_attn_varlen_backward_sm80(
     seqlen_q = max_seqlen_q
     seqlen_k = max_seqlen_k
     softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / (head_dim**0.5)
-    softmax_threshold = softmax_threshold if softmax_threshold is not None else 1.0
     qhead_per_kvhead = num_heads_q // num_heads_kv
     if is_local and window_sizes is None:
         window_sizes = window_sizes_heuristic(seqlen_k, num_heads_kv, device)
