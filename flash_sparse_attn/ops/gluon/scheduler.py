@@ -2273,11 +2273,11 @@ class AttnBwdPointerScheduler:
         stride_vb: gl.tensor = 0,
         stride_vh: gl.tensor = 0,
         stride_vn: gl.tensor = 0,
+        stride_lb: gl.tensor = 0,
+        stride_lh: gl.tensor = 0,
         stride_dob: gl.tensor = 0,
         stride_doh: gl.tensor = 0,
         stride_dom: gl.tensor = 0,
-        stride_lb: gl.tensor = 0,
-        stride_lh: gl.tensor = 0,
         stride_pb: gl.tensor = 0,
         stride_ph: gl.tensor = 0,
         stride_dqab: gl.tensor = 0,
@@ -2333,16 +2333,16 @@ class AttnBwdPointerScheduler:
         :type stride_vh: tensor
         :param stride_vn: V sequence stride
         :type stride_vn: tensor
+        :param stride_lb: LSELog2 batch stride
+        :type stride_lb: tensor
+        :param stride_lh: LSELog2 head stride
+        :type stride_lh: tensor
         :param stride_dob: dO batch stride
         :type stride_dob: tensor
         :param stride_doh: dO head stride
         :type stride_doh: tensor
         :param stride_dom: dO sequence stride
         :type stride_dom: tensor
-        :param stride_lb: LSELog2 batch stride
-        :type stride_lb: tensor
-        :param stride_lh: LSELog2 head stride
-        :type stride_lh: tensor
         :param stride_pb: dPsum batch stride
         :type stride_pb: tensor
         :param stride_ph: dPsum head stride
