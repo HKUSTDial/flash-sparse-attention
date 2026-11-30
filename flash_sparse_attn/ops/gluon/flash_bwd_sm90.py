@@ -622,8 +622,7 @@ def _bwd_inner_sm90_kernel(
         mbarrier.arrive(dpsum_release.index(stage))
 
         # Compute dS
-        rP_dp = gl.convert_layout(rP, config.mma_dp_layout)
-        rdS = rP_dp * (acc_dP - rdPsum[None, :])
+        rdS = gl.convert_layout(rP, config.mma_dp_layout) * (acc_dP - rdPsum[None, :])
 
         # Pack dS
         rdS_packed = pack_mma_operand(rdS, sQ.dtype, mma_dk_lhs_layout)
