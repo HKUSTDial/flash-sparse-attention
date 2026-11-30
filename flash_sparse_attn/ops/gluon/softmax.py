@@ -369,18 +369,18 @@ def finalize(
     if CHECK_NAN:
         invalid = (row_sum == 0.0) | (row_sum != row_sum)
         row_scale = gl.where(invalid, 1.0, final_scale / row_sum)
-        lse = gl.where(
+        rLSE = gl.where(
             invalid,
             float("-inf"),
             row_max * scale_log2 + log2(row_sum, FAST_MATH=True),
         )
     else:
         row_scale = final_scale / row_sum
-        lse = row_max * scale_log2 + log2(row_sum, FAST_MATH=True)
+        rLSE = row_max * scale_log2 + log2(row_sum, FAST_MATH=True)
     if not IS_LOG2:
         ln2: gl.constexpr = 0.6931471805599453
-        lse *= ln2
-    return row_scale, lse
+        rLSE *= ln2
+    return row_scale, rLSE
 
 
 @gluon.jit
