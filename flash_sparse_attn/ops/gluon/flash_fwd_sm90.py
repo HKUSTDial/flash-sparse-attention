@@ -7,7 +7,6 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from triton.experimental.gluon.language.nvidia.hopper import (
-    fence_async_shared,
     mbarrier,
     tma,
     warpgroup_mma,
@@ -86,16 +85,15 @@ def _fwd_producer_sm90_kernel(
 
     # Load Q
     if config.HAS_CU_SEQLENS_Q:
-        q_coords = (
-            [
-                config.offset_q + config.m_block * config.TILE_M // config.QHEAD_PER_KVHEAD_PACKGQA,
-                config.head_idx,
-                config.m_block * config.TILE_M % config.QHEAD_PER_KVHEAD_PACKGQA,
-                0,
-            ]
-            if config.PACK_GQA
-            else [config.offset_q + config.m_block * config.TILE_M, config.head_idx, 0]
-        )
+        q_coords = [
+            0x40000000,
+            config.offset_q + config.actual_seqlen_q,
+            0x40000000
+            - config.actual_seqlen_q
+            + config.m_block * config.TILE_M // config.QHEAD_PER_KVHEAD_PACKGQA,
+            config.head_idx * config.QHEAD_PER_KVHEAD_PACKGQA,
+            0,
+        ]
     else:
         q_coords = (
             [
@@ -554,16 +552,6 @@ def _fwd_consumer_sm90_kernel(
 
     # Wait for Q
     mbarrier.wait(q_ready, 0)
-    # NOTE: Per-sequence device-side Q descriptors are correct but slower to construct per CTA.
-    if not EVEN_M and (config.m_block + 1) * config.TILE_M > (
-        config.actual_seqlen_q * config.QHEAD_PER_KVHEAD_PACKGQA
-    ):
-        # NOTE: Zero partial Q rows so the consumer-wide cannot observe the next varlen sequence.
-        pQ = ptrs_sched.make_q_predicate(config)
-        rQ = sQ.load(config.copy_q_layout)
-        sQ.store(gl.where(pQ, rQ, 0))
-        fence_async_shared()
-        gl.barrier()
 
     # First iteration with seqlen masking
     n_block_max = block_sched.n_block_max - 1
@@ -1428,21 +1416,22 @@ def _flash_attn_varlen_forward_sm90(
     q_dtype = gl.bfloat16 if q.dtype == torch.bfloat16 else gl.float16
     k_dtype = gl.bfloat16 if k.dtype == torch.bfloat16 else gl.float16
     v_dtype = gl.bfloat16 if v.dtype == torch.bfloat16 else gl.float16
-    q_block_shape = (
-        [TILE_M, 1, TILE_K]
-        if not pack_gqa
-        else [max(TILE_M // qhead_per_kvhead, 1), 1, min(qhead_per_kvhead, TILE_M), TILE_K]
-    )
+    q_block_shape = [1, 1, TILE_M // qhead_per_kvhead_packgqa, qhead_per_kvhead_packgqa, TILE_K]
     k_block_shape = [TILE_N, 1, TILE_K]
     v_block_shape = [TILE_N, 1, TILE_K]
     q_layout = gl.NVMMASharedLayout.get_default_for(q_block_shape, q_dtype)
     k_layout = gl.NVMMASharedLayout.get_default_for(k_block_shape, k_dtype)
     v_layout = gl.NVMMASharedLayout.get_default_for(v_block_shape, v_dtype)
-    desc_q = TensorDescriptor.from_tensor(
-        q if not pack_gqa else q.unflatten(-2, (num_heads_kv, qhead_per_kvhead)),
+    desc_q = TensorDescriptor(
+        q,
+        [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_q, head_dim],
+        [2**34 - q.stride(0), q.stride(0), *q.stride()],
         q_block_shape,
         q_layout,
     )
+    # TODO: move ragged virtual dimensions overstate the compact varlen allocation to TensorDescriptor
+    # https://github.com/triton-lang/triton/issues/13001
+    desc_q.allow_small_alloc = True
     desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
     desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
     triton.set_allocator(alloc_fn)
