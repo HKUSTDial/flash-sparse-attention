@@ -979,7 +979,7 @@ def _bwd_consumer_sm90_kernel(
             # Advance the Q/dO pipeline
             iter += 1
 
-        # Process m_blocks with local sink masking
+        # Process m_blocks with pefix-sink masking
         for m_block in range(
             block_sched.m_block_sink_min,
             block_sched.m_block_sink_max,

@@ -302,11 +302,11 @@ def _bwd_sm80_kernel(
     stride_vb,
     stride_vh,
     stride_vn,
+    stride_lb,
+    stride_lh,
     stride_dob,
     stride_doh,
     stride_dom,
-    stride_lb,
-    stride_lh,
     stride_pb,
     stride_ph,
     stride_dqab,
@@ -480,11 +480,11 @@ def _bwd_sm80_kernel(
         stride_vb=stride_vb,
         stride_vh=stride_vh,
         stride_vn=stride_vn,
+        stride_lb=stride_lb,
+        stride_lh=stride_lh,
         stride_dob=stride_dob,
         stride_doh=stride_doh,
         stride_dom=stride_dom,
-        stride_lb=stride_lb,
-        stride_lh=stride_lh,
         stride_pb=stride_pb,
         stride_ph=stride_ph,
         stride_dqab=stride_dqab,
@@ -758,8 +758,8 @@ def _bwd_sm80_kernel(
         # Commit dO and dPsum group
         async_copy.commit_group()
 
-    # Process m_blocks with causal masking
     if IS_CAUSAL or IS_LOCAL:
+        # Process m_blocks with causal masking
         for m_block in range(
             block_sched.m_block_min,
             block_sched.m_block_min_no_mask,
@@ -792,8 +792,8 @@ def _bwd_sm80_kernel(
             # Toggle the q_stage for the next iteration
             q_stage = 1 - q_stage
 
-    # Process m_blocks without masking
     if not IS_LOCAL and block_sched.m_block_min_no_mask < m_block_max:
+        # Process m_blocks without masking
         for m_block in range(
             block_sched.m_block_min_no_mask,
             m_block_max,
@@ -975,7 +975,6 @@ def _bwd_sm80_kernel(
                 # Toggle the q_stage for the next iteration
                 q_stage = 1 - q_stage
 
-        # Process m_blocks with local sink masking
         if block_sched.m_block_sink_min < block_sched.m_block_sink_max:
             # Synchronize to ensure all previous shared-memory reads are complete
             gl.barrier()
@@ -1022,6 +1021,7 @@ def _bwd_sm80_kernel(
             # Commit dO and dPsum group
             async_copy.commit_group()
 
+            # Process m_blocks with pefix-sink masking
             for m_block in range(
                 block_sched.m_block_sink_min,
                 block_sched.m_block_sink_max,
@@ -1222,11 +1222,11 @@ def _flash_attn_backward_sm80(
         v.stride(-4),
         v.stride(-2),
         v.stride(-3),
+        lse_log2.stride(-3),
+        lse_log2.stride(-2),
         dout.stride(-4),
         dout.stride(-2),
         dout.stride(-3),
-        lse_log2.stride(-3),
-        lse_log2.stride(-2),
         dpsum.stride(-3),
         dpsum.stride(-2),
         dq_accum.stride(-4),
@@ -1450,10 +1450,10 @@ def _flash_attn_varlen_backward_sm80(
         v.stride(-2),
         v.stride(-3),
         0,
+        lse_log2.stride(-2),
+        0,
         dout.stride(-2),
         dout.stride(-3),
-        0,
-        lse_log2.stride(-2),
         0,
         dpsum.stride(-2),
         0,
