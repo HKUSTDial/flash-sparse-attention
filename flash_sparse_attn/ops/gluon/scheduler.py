@@ -3103,7 +3103,7 @@ class SoftmaxScheduler:
         :param PARTIAL_SUM: boolean flag indicating if partial sums are retained
         :type PARTIAL_SUM: bool
 
-        :return p: online softmax probabilities for the current score
+        :return rP: online softmax probabilities for the current score
         :return row_max_new: updated running maximum values per row
         :return row_sum_new: updated running sum values per row
         :return row_scale: scaling factors for the previous output accumulator
@@ -3220,7 +3220,7 @@ class SoftmaxScheduler:
         :type CHECK_NAN: bool
 
         :return row_scale: final scaling factors for the output accumulator
-        :return lse: final logsumexp values per row
+        :return rLSE: final logsumexp values per row
         """
         return finalize(
             row_max=row_max,
