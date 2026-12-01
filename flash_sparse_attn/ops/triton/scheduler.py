@@ -1182,7 +1182,7 @@ class AttnBwdBlockScheduler:
             seqlen_k=config.actual_seqlen_k,
             n_block=config.n_block,
             m_block_min=m_block_min,
-            m_block_max=m_block_max - 1,
+            m_block_max=m_block_max,
             window_size_right=0,
             window_size_near=config.window_size_near,
             TILE_N=config.TILE_N,
@@ -1672,7 +1672,7 @@ class AttnFwdPointerScheduler:
         self,
         config: AttnFwdConfig,
         out_ptrs,
-        o_tile,
+        o,
     ):
         """
         Store the O tile for the current M block.
@@ -1681,28 +1681,28 @@ class AttnFwdPointerScheduler:
         :type config: AttnFwdConfig
         :param out_ptrs: O pointer
         :type out_ptrs: tensor
-        :param o_tile: O tile of shape [TILE_M, TILE_K]
-        :type o_tile: tensor
+        :param o: O tile of shape [TILE_M, TILE_K]
+        :type o: tensor
         """
         if not config.IS_SPLIT_KV:
             if config.PACK_GQA:
-                o_tile = o_tile.to(out_ptrs.dtype.element_ty)
+                o = o.to(out_ptrs.dtype.element_ty)
             else:
-                o_tile = o_tile.to(out_ptrs.dtype)
+                o = o.to(out_ptrs.dtype)
         if config.PACK_GQA:
             offs_m = config.m_block * config.TILE_M + config.offs_m()
             tl.store(
                 out_ptrs,
-                o_tile,
+                o,
                 mask=((offs_m // config.QHEAD_PER_KVHEAD_PACKGQA) < config.actual_seqlen_q)[:, None]
                 & (config.offs_k() < config.head_dim)[None, :],
                 cache_modifier=".wb",
             )
         else:
-            out_ptrs.store([config.m_block * config.TILE_M, 0], o_tile)
+            out_ptrs.store([config.m_block * config.TILE_M, 0], o)
 
     @triton.jit
-    def store_lse(self, config: AttnFwdConfig, lse_ptrs, lse_tile):
+    def store_lse(self, config: AttnFwdConfig, lse_ptrs, lse):
         """
         Store the LSE tile for the current M block.
 
@@ -1710,14 +1710,14 @@ class AttnFwdPointerScheduler:
         :type config: AttnFwdConfig
         :param lse_ptrs: LSE pointer
         :type lse_ptrs: tensor
-        :param lse_tile: LSE tile of shape [TILE_M]
-        :type lse_tile: tensor
+        :param lse: LSE tile of shape [TILE_M]
+        :type lse: tensor
         """
         if config.PACK_GQA:
             offs_m = config.m_block * config.TILE_M + config.offs_m()
             tl.store(
                 lse_ptrs,
-                lse_tile,
+                lse,
                 mask=((offs_m // config.QHEAD_PER_KVHEAD_PACKGQA) < config.actual_seqlen_q),
                 cache_modifier=".wb",
             )
@@ -1725,7 +1725,7 @@ class AttnFwdPointerScheduler:
             offs_m = config.m_block * config.TILE_M + config.offs_m()
             tl.store(
                 lse_ptrs,
-                lse_tile,
+                lse,
                 mask=offs_m < config.actual_seqlen_q,
                 cache_modifier=".wb",
             )
@@ -1747,10 +1747,10 @@ class AttnFwdPointerScheduler:
         :param lse_ptrs: LSE pointer
         :type lse_ptrs: tensor
         """
-        lse_tile = tl.full((config.TILE_M,), float("-inf"), dtype=tl.float32)
-        self.store_lse(config, lse_ptrs, lse_tile)
-        o_tile = tl.zeros((config.TILE_M, config.TILE_K), dtype=tl.float32)
-        self.store_out(config, out_ptrs, o_tile)
+        lse = tl.full((config.TILE_M,), float("-inf"), dtype=tl.float32)
+        self.store_lse(config, lse_ptrs, lse)
+        o = tl.zeros((config.TILE_M, config.TILE_K), dtype=tl.float32)
+        self.store_out(config, out_ptrs, o)
 
 
 @aggregate
@@ -2040,7 +2040,7 @@ class AttnBwdPointerScheduler:
                 stride_batch=stride_dkb,
                 stride_seq=stride_dkn,
                 HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
-                USE_PADDED=True,
+                USE_PADDED=config.IS_SPLIT_QO,
             )
             if dK is not None
             else None
@@ -2054,7 +2054,7 @@ class AttnBwdPointerScheduler:
                 stride_batch=stride_dvb,
                 stride_seq=stride_dvn,
                 HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
-                USE_PADDED=True,
+                USE_PADDED=config.IS_SPLIT_QO,
             )
             if dV is not None
             else None
@@ -2341,7 +2341,7 @@ class AttnBwdPointerScheduler:
         )
 
     @triton.jit
-    def store_dq(self, config: AttnBwdConfig, dq_ptrs, m_block, dq_tile):
+    def store_dq(self, config: AttnBwdConfig, dq_ptrs, m_block, dq):
         """
         Store the dQ tile for the selected M block.
 
@@ -2351,13 +2351,13 @@ class AttnBwdPointerScheduler:
         :type dq_ptrs: tensor
         :param m_block: selected M block index
         :type m_block: tensor
-        :param dq_tile: dQ tile of shape [TILE_M, TILE_K]
-        :type dq_tile: tensor
+        :param dq: dQ tile of shape [TILE_M, TILE_K]
+        :type dq: tensor
         """
-        dq_ptrs.atomic_add([m_block * config.TILE_M, 0], dq_tile)
+        dq_ptrs.atomic_add([m_block * config.TILE_M, 0], dq)
 
     @triton.jit
-    def store_dk(self, config: AttnBwdConfig, dk_ptrs, dk_tile):
+    def store_dk(self, config: AttnBwdConfig, dk_ptrs, dk):
         """
         Store the dK tile for the current N block.
 
@@ -2365,16 +2365,18 @@ class AttnBwdPointerScheduler:
         :type config: AttnBwdConfig
         :param dk_ptrs: dK pointer
         :type dk_ptrs: tensor
-        :param dk_tile: dK tile of shape [TILE_N, TILE_K]
-        :type dk_tile: tensor
+        :param dk: dK tile of shape [TILE_N, TILE_K]
+        :type dk: tensor
         """
+        if not config.IS_SPLIT_QO:
+            dk = dk.to(dk_ptrs.dtype)
         if config.QHEAD_PER_KVHEAD > 1:
-            dk_ptrs.atomic_add([config.n_block * config.TILE_N, 0], dk_tile)
+            dk_ptrs.atomic_add([config.n_block * config.TILE_N, 0], dk)
         else:
-            dk_ptrs.store([config.n_block * config.TILE_N, 0], dk_tile)
+            dk_ptrs.store([config.n_block * config.TILE_N, 0], dk)
 
     @triton.jit
-    def store_dv(self, config: AttnBwdConfig, dv_ptrs, dv_tile):
+    def store_dv(self, config: AttnBwdConfig, dv_ptrs, dv):
         """
         Store the dV tile for the current N block.
 
@@ -2382,13 +2384,15 @@ class AttnBwdPointerScheduler:
         :type config: AttnBwdConfig
         :param dv_ptrs: dV pointer
         :type dv_ptrs: tensor
-        :param dv_tile: dV tile of shape [TILE_N, TILE_K]
-        :type dv_tile: tensor
+        :param dv: dV tile of shape [TILE_N, TILE_K]
+        :type dv: tensor
         """
+        if not config.IS_SPLIT_QO:
+            dv = dv.to(dv_ptrs.dtype)
         if config.QHEAD_PER_KVHEAD > 1:
-            dv_ptrs.atomic_add([config.n_block * config.TILE_N, 0], dv_tile)
+            dv_ptrs.atomic_add([config.n_block * config.TILE_N, 0], dv)
         else:
-            dv_ptrs.store([config.n_block * config.TILE_N, 0], dv_tile)
+            dv_ptrs.store([config.n_block * config.TILE_N, 0], dv)
 
 
 @aggregate
