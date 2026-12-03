@@ -9,12 +9,11 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 @pytest.mark.parametrize("is_sparse", [False, True], ids=["dense", "sparse"])
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("is_quant", [False, True])
-def test_varlen_decode(is_sparse, is_local, head_dim, is_quant):
+def test_varlen_decode(attention_backend, is_sparse, is_local, head_dim):
     set_seed(0)
     run_varlen_decode_case(
+        backend=attention_backend,
         is_sparse=is_sparse,
         is_local=is_local,
-        is_quant=is_quant,
         head_dim=head_dim,
     )

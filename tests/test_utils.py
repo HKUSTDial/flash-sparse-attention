@@ -97,12 +97,6 @@ def format_ms(value: Optional[float]) -> str:
     return f"{value:.6f}" if value is not None else "N/A"
 
 
-def quantize_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a tensor to FP8 E5M2 with a per-tensor scale."""
-    scale = (x.abs().amax() / torch.finfo(torch.float8_e5m2).max).clamp_min(1e-12)
-    return (x / scale).to(torch.float8_e5m2), scale.float()
-
-
 def _get_layers_container(model):
     if hasattr(model, "model") and hasattr(model.model, "layers"):
         return model.model.layers

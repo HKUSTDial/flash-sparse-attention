@@ -13,9 +13,12 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 @pytest.mark.parametrize("is_split_kv", [False, True])
 @pytest.mark.parametrize("is_split_qo", [False, True])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_base_backward(is_sparse, is_causal, is_local, is_split_kv, is_split_qo, head_dim):
+def test_base_backward(
+    attention_backend, is_sparse, is_causal, is_local, is_split_kv, is_split_qo, head_dim
+):
     set_seed(0)
     run_base_backward_case(
+        backend=attention_backend,
         is_sparse=is_sparse,
         is_causal=is_causal,
         is_local=is_local,

@@ -9,15 +9,17 @@ from tabulate import tabulate
 from tqdm import tqdm
 from triton.testing import do_bench
 
+from attention_backend import (
+    SUPPORTED_BACKENDS,
+    AttentionBackend,
+    get_attention_backend,
+)
 from benchmark_plot import plot_benchmark_results
-from flash_sparse_attn.ops.triton.interface import flash_attn_func
-from flash_sparse_attn.ops.triton.utils import window_sizes_heuristic
 from test_utils import (
     BenchmarkConfig,
     format_ms,
     generate_decode_configs,
     generate_inputs,
-    quantize_fp8,
 )
 
 
@@ -27,14 +29,14 @@ BenchmarkMode = Literal["auto", "eager", "graph"]
 @dataclass(frozen=True)
 class DecBenchmarkResult:
     config: BenchmarkConfig
+    backend_name: str
     fa_ms: Optional[float] = None
     cudnn_ms: Optional[float] = None
-    fsa_base_ms: Optional[float] = None
-    fsa_window_ms: Optional[float] = None
-    fsa_split_ms: Optional[float] = None
-    fsa_quant_ms: Optional[float] = None
-    fsa_skip_ms: Optional[float] = None
-    fsa_all_ms: Optional[float] = None
+    base_ms: Optional[float] = None
+    window_ms: Optional[float] = None
+    split_ms: Optional[float] = None
+    sparse_ms: Optional[float] = None
+    all_ms: Optional[float] = None
     error_message: Optional[str] = None
 
 
@@ -166,11 +168,11 @@ def benchmark_cudnn_decode(
 
 def _benchmark_fsa_decode(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
     *,
     is_local: bool = False,
     is_sparse: bool = False,
     is_split_kv: bool = False,
-    is_quant: bool = False,
     device: str = "cuda",
     mode: BenchmarkMode = "auto",
 ) -> Optional[float]:
@@ -181,18 +183,8 @@ def _benchmark_fsa_decode(
         dtype=torch.bfloat16,
         layout="bshd",
     )
-    kwargs = {}
-    if is_quant:
-        q, query_scale = quantize_fp8(q)
-        k, key_scale = quantize_fp8(k)
-        v, value_scale = quantize_fp8(v)
-        kwargs.update(
-            query_scale=query_scale,
-            key_scale=key_scale,
-            value_scale=value_scale,
-        )
     window_sizes = (
-        window_sizes_heuristic(
+        backend.window_sizes_heuristic(
             cfg.seqlen_k,
             cfg.num_kv_heads,
             device=torch.device(device),
@@ -203,20 +195,19 @@ def _benchmark_fsa_decode(
     try:
 
         def fn():
-            return flash_attn_func(
+            return backend.flash_attn_func(
                 q,
                 k,
                 v,
                 is_local=is_local,
                 is_sparse=is_sparse,
                 is_split_kv=is_split_kv,
-                is_quant=is_quant,
+                pack_gqa=True,
                 softmax_scale=cfg.head_dim**-0.5,
                 window_sizes=window_sizes,
                 softmax_threshold=1.0 if is_sparse else None,
-                is_autotune=True,
+                is_autotune=False,
                 skip_checks=True,
-                **kwargs,
             )
 
         return do_bench_decode(fn, mode=mode)
@@ -226,55 +217,52 @@ def _benchmark_fsa_decode(
 
 def benchmark_fsa_base_decode(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
     device: str = "cuda",
     mode: BenchmarkMode = "auto",
 ) -> Optional[float]:
-    return _benchmark_fsa_decode(cfg, device=device, mode=mode)
+    return _benchmark_fsa_decode(cfg, backend, device=device, mode=mode)
 
 
 def benchmark_fsa_window_decode(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
     device: str = "cuda",
     mode: BenchmarkMode = "auto",
 ) -> Optional[float]:
-    return _benchmark_fsa_decode(cfg, is_local=True, device=device, mode=mode)
+    return _benchmark_fsa_decode(cfg, backend, is_local=True, device=device, mode=mode)
 
 
 def benchmark_fsa_split_decode(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
     device: str = "cuda",
     mode: BenchmarkMode = "auto",
 ) -> Optional[float]:
-    return _benchmark_fsa_decode(cfg, is_split_kv=True, device=device, mode=mode)
+    return _benchmark_fsa_decode(cfg, backend, is_split_kv=True, device=device, mode=mode)
 
 
-def benchmark_fsa_quant_decode(
+def benchmark_fsa_sparse_decode(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
     device: str = "cuda",
     mode: BenchmarkMode = "auto",
 ) -> Optional[float]:
-    return _benchmark_fsa_decode(cfg, is_quant=True, device=device, mode=mode)
-
-
-def benchmark_fsa_skip_decode(
-    cfg: BenchmarkConfig,
-    device: str = "cuda",
-    mode: BenchmarkMode = "auto",
-) -> Optional[float]:
-    return _benchmark_fsa_decode(cfg, is_sparse=True, device=device, mode=mode)
+    return _benchmark_fsa_decode(cfg, backend, is_sparse=True, device=device, mode=mode)
 
 
 def benchmark_fsa_all_decode(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
     device: str = "cuda",
     mode: BenchmarkMode = "auto",
 ) -> Optional[float]:
     return _benchmark_fsa_decode(
         cfg,
+        backend,
         is_local=True,
         is_sparse=True,
         is_split_kv=True,
-        is_quant=True,
         device=device,
         mode=mode,
     )
@@ -282,23 +270,27 @@ def benchmark_fsa_all_decode(
 
 def run_benchmark(
     cfg: BenchmarkConfig,
+    backend: AttentionBackend,
+    fa_ms: Optional[float],
+    cudnn_ms: Optional[float],
     benchmark_mode: BenchmarkMode = "auto",
 ) -> DecBenchmarkResult:
     try:
         return DecBenchmarkResult(
             config=cfg,
-            fa_ms=benchmark_fa_decode(cfg, mode=benchmark_mode),
-            cudnn_ms=benchmark_cudnn_decode(cfg, mode=benchmark_mode),
-            fsa_base_ms=benchmark_fsa_base_decode(cfg, mode=benchmark_mode),
-            fsa_window_ms=benchmark_fsa_window_decode(cfg, mode=benchmark_mode),
-            fsa_split_ms=benchmark_fsa_split_decode(cfg, mode=benchmark_mode),
-            fsa_quant_ms=benchmark_fsa_quant_decode(cfg, mode=benchmark_mode),
-            fsa_skip_ms=benchmark_fsa_skip_decode(cfg, mode=benchmark_mode),
-            fsa_all_ms=benchmark_fsa_all_decode(cfg, mode=benchmark_mode),
+            backend_name=backend.name,
+            fa_ms=fa_ms,
+            cudnn_ms=cudnn_ms,
+            base_ms=benchmark_fsa_base_decode(cfg, backend, mode=benchmark_mode),
+            window_ms=benchmark_fsa_window_decode(cfg, backend, mode=benchmark_mode),
+            split_ms=benchmark_fsa_split_decode(cfg, backend, mode=benchmark_mode),
+            sparse_ms=benchmark_fsa_sparse_decode(cfg, backend, mode=benchmark_mode),
+            all_ms=benchmark_fsa_all_decode(cfg, backend, mode=benchmark_mode),
         )
     except Exception as exc:
         return DecBenchmarkResult(
             config=cfg,
+            backend_name=backend.name,
             error_message=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
         )
 
@@ -312,14 +304,14 @@ def print_results(results: List[DecBenchmarkResult]) -> None:
         "Sq",
         "Sk",
         "Causal",
+        "Backend",
         "FA",
         "cuDNN",
-        "FSA Base",
-        "FSA Window",
-        "FSA Split",
-        "FSA Quant",
-        "FSA Skip",
-        "FSA All",
+        "Base",
+        "Window",
+        "Split",
+        "Sparse",
+        "All",
     ]
     rows = []
     for result in results:
@@ -332,21 +324,21 @@ def print_results(results: List[DecBenchmarkResult]) -> None:
             config.seqlen_q,
             config.seqlen_k,
             config.is_causal,
+            result.backend_name,
         ]
         if result.error_message:
-            rows.append(prefix + ["ERR"] * 8)
+            rows.append(prefix + ["ERR"] * 7)
         else:
             rows.append(
                 prefix
                 + [
                     format_ms(result.fa_ms),
                     format_ms(result.cudnn_ms),
-                    format_ms(result.fsa_base_ms),
-                    format_ms(result.fsa_window_ms),
-                    format_ms(result.fsa_split_ms),
-                    format_ms(result.fsa_quant_ms),
-                    format_ms(result.fsa_skip_ms),
-                    format_ms(result.fsa_all_ms),
+                    format_ms(result.base_ms),
+                    format_ms(result.window_ms),
+                    format_ms(result.split_ms),
+                    format_ms(result.sparse_ms),
+                    format_ms(result.all_ms),
                 ]
             )
     print(tabulate(rows, headers=headers, tablefmt="github"))
@@ -355,10 +347,22 @@ def print_results(results: List[DecBenchmarkResult]) -> None:
 def parse_args():
     parser = argparse.ArgumentParser(description="FSA decode benchmark")
     parser.add_argument(
+        "--backend",
+        action="append",
+        choices=SUPPORTED_BACKENDS,
+        help="Attention backend to benchmark",
+    )
+    parser.add_argument(
         "--benchmark-mode",
         default="auto",
         choices=["auto", "eager", "graph"],
         help="Benchmark mode: auto (try CUDA graph), eager, or graph",
+    )
+    parser.add_argument(
+        "--seqlen-k",
+        action="append",
+        type=int,
+        help="KV sequence length to benchmark",
     )
     return parser.parse_args()
 
@@ -374,21 +378,38 @@ def main() -> None:
         batch_sizes=[1],
         num_heads=[32],
         num_kv_heads=[8],
-        seqlens_k=[1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072],
+        seqlens_k=args.seqlen_k or [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072],
         head_dims=[128],
         is_causal=False,
     )
+    backend_names = list(dict.fromkeys(args.backend or SUPPORTED_BACKENDS))
+    backends = [get_attention_backend(name) for name in backend_names]
 
     benchmark_mode: BenchmarkMode = args.benchmark_mode
     device_name = torch.cuda.get_device_name(0)
-    print(f"Running {len(configs)} decode benchmark configurations on {device_name}...")
+    print(
+        f"Running {len(configs)} decode benchmark configurations for "
+        f"{', '.join(backend_names)} on {device_name}..."
+    )
     print(f"Benchmark mode: {benchmark_mode}")
-    results = [
-        run_benchmark(config, benchmark_mode=benchmark_mode)
-        for config in tqdm(configs, desc="Benchmarking decode")
-    ]
+    results = []
+    for config in tqdm(configs, desc="Benchmarking decode"):
+        fa_ms = benchmark_fa_decode(config, mode=benchmark_mode)
+        cudnn_ms = benchmark_cudnn_decode(config, mode=benchmark_mode)
+        results.extend(
+            run_benchmark(
+                config,
+                backend,
+                fa_ms,
+                cudnn_ms,
+                benchmark_mode=benchmark_mode,
+            )
+            for backend in backends
+        )
     print_results(results)
-    plot_benchmark_results(results, phase="decode")
+    for backend_name in backend_names:
+        backend_results = [r for r in results if r.backend_name == backend_name]
+        plot_benchmark_results(backend_results, phase=f"decode_{backend_name}")
 
 
 if __name__ == "__main__":

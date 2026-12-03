@@ -28,12 +28,11 @@ _HATCHES = ["///", "\\\\", "||", "..", "++", "OO", "**", "xx"]
 _SERIES_COLORS = {
     "FA": "C0",  # blue
     "cuDNN": "C1",  # orange
-    "FSA Base": "C2",  # green
-    "FSA Flex Window": "C4",  # purple
-    "FSA Split Combine": "C5",  # brown
-    "FSA Fused Quant": "C6",  # pink
-    "FSA Sparse Softmax": "C7",  # gray
-    "FSA All": "C3",  # red
+    "Base": "C2",  # green
+    "Window": "C4",  # purple
+    "Split": "C5",  # brown
+    "Sparse": "C6",  # pink
+    "All": "C3",  # red
 }
 
 
@@ -41,12 +40,11 @@ def _field_to_label(field_name: str) -> str:
     _LABEL_MAP = {
         "fa": "FA",
         "cudnn": "cuDNN",
-        "fsa_base": "FSA Base",
-        "fsa_window": "FSA Flex Window",
-        "fsa_split": "FSA Split Combine",
-        "fsa_quant": "FSA Fused Quant",
-        "fsa_skip": "FSA Sparse Softmax",
-        "fsa_all": "FSA All",
+        "base": "Base",
+        "window": "Window",
+        "split": "Split",
+        "sparse": "Sparse",
+        "all": "All",
     }
     stem = field_name.removesuffix("_ms")
     if stem in _LABEL_MAP:
@@ -59,10 +57,10 @@ def _discover_active_series(ok: list):
     result_cls = type(ok[0])
     ms_fields = [f.name for f in dataclasses.fields(result_cls) if f.name.endswith("_ms")]
 
-    baseline = [f for f in ms_fields if not f.startswith("fsa")]
-    fsa = [f for f in ms_fields if f.startswith("fsa")]
+    baseline = [f for f in ms_fields if f in ("fa_ms", "cudnn_ms")]
+    backend = [f for f in ms_fields if f not in baseline]
 
-    ordered = baseline + fsa
+    ordered = baseline + backend
 
     def _collect(fields):
         out = []
@@ -128,13 +126,6 @@ def _plot_line(
     ax.set_facecolor("white")
     x = np.array(seqlens, dtype=float)
 
-    # Identify baseline series for speedup annotations
-    baseline_vals = None
-    for label, vals in active:
-        if label == "FA":
-            baseline_vals = vals
-            break
-
     for idx, (label, vals) in enumerate(active):
         ci = _SERIES_COLORS.get(label, f"C{idx}")
         ax.plot(x, vals, label=label, color=ci, linewidth=2, linestyle="-")
@@ -158,24 +149,6 @@ def _plot_line(
             linewidth=0.9,
             zorder=4,
         )
-
-        # Annotate speedup relative to FA on non-FA series
-        if baseline_vals is not None and label != "FA":
-            for i, (xi, val, base) in enumerate(zip(x, vals, baseline_vals)):
-                if math.isnan(val) or math.isnan(base) or val <= 0:
-                    continue
-                speedup = base / val
-                ax.annotate(
-                    f"{speedup:.1f}x",
-                    xy=(xi, val),
-                    xytext=(0, -14),
-                    textcoords="offset points",
-                    ha="center",
-                    va="top",
-                    fontsize=8,
-                    fontweight="bold",
-                    color=ci,
-                )
 
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
@@ -252,22 +225,14 @@ def _plot_bar(
     _EDGE_COLORS = {
         "FA": "#0e3b5a",  # dark blue (C0)
         "cuDNN": "#b35608",  # dark orange (C1)
-        "FSA Base": "#1a6b1a",  # dark green (C2)
-        "FSA Flex Window": "#5c3d7a",  # dark purple (C4)
-        "FSA Split Combine": "#5a3730",  # dark brown (C5)
-        "FSA Fused Quant": "#a34d8a",  # dark pink (C6)
-        "FSA Sparse Softmax": "#4a4a4a",  # dark gray (C7)
-        "FSA All": "#8b1a1a",  # dark red (C3)
+        "Base": "#1a6b1a",  # dark green (C2)
+        "Window": "#5c3d7a",  # dark purple (C4)
+        "Split": "#5a3730",  # dark brown (C5)
+        "Sparse": "#a34d8a",  # dark pink (C6)
+        "All": "#8b1a1a",  # dark red (C3)
     }
 
     fig, ax = plt.subplots(figsize=(max(10.5, n_groups * 1.8), 4.5))
-
-    # Identify baseline series for speedup annotations
-    baseline_vals = None
-    for label, vals in active:
-        if label == "FA":
-            baseline_vals = vals
-            break
 
     for j, (label, vals) in enumerate(active):
         ci = _SERIES_COLORS.get(label, f"C{j}")
@@ -284,24 +249,6 @@ def _plot_bar(
             hatch=_HATCHES[j % len(_HATCHES)],
             alpha=0.9,
         )
-
-        # Annotate speedup relative to FA on non-FA bars
-        if baseline_vals is not None and label != "FA":
-            for i, (pos, val, base) in enumerate(zip(positions, vals, baseline_vals)):
-                if math.isnan(val) or math.isnan(base) or val <= 0:
-                    continue
-                speedup = base / val
-                ax.annotate(
-                    f"{speedup:.1f}x",
-                    xy=(pos, val),
-                    xytext=(0, 4),
-                    textcoords="offset points",
-                    ha="center",
-                    va="bottom",
-                    fontsize=5,
-                    fontweight="bold",
-                    color=ci,
-                )
 
     ax.set_xticks(group_centers)
     ax.set_xticklabels([str(v) for v in seqlens], rotation=30, ha="right", fontsize=11)

@@ -2,8 +2,8 @@ from typing import Optional, Sequence
 
 import torch
 
-from flash_sparse_attn.ops.triton.interface import flash_attn_func, flash_attn_varlen_func
 from flash_sparse_attn.ops.triton.utils import window_sizes_heuristic
+from attention_backend import AttentionBackend
 
 
 CORRECTNESS_DTYPE = torch.bfloat16
@@ -175,17 +175,9 @@ def _kind(is_sparse: bool) -> str:
     return "sparse" if is_sparse else "dense"
 
 
-def _threshold(is_sparse: bool):
-    return -128.0 if is_sparse else None
-
-
-def _quantize(x: torch.Tensor):
-    scale = (x.abs().amax() / torch.finfo(torch.float8_e5m2).max).clamp_min(1e-12)
-    return (x / scale).to(torch.float8_e5m2), scale.float()
-
-
 def run_base_forward_case(
     *,
+    backend: AttentionBackend,
     is_sparse: bool,
     is_causal: bool,
     is_local: bool,
@@ -201,7 +193,7 @@ def run_base_forward_case(
     v = torch.randn_like(k)
     softmax_scale = head_dim**-0.5
 
-    out = flash_attn_func(
+    out = backend.flash_attn_func(
         q,
         k,
         v,
@@ -211,7 +203,6 @@ def run_base_forward_case(
         is_split_kv=is_split_kv,
         pack_gqa=pack_gqa,
         softmax_scale=softmax_scale,
-        softmax_threshold=_threshold(is_sparse),
         is_autotune=False,
     )
     out_ref = _reference_forward(
@@ -235,6 +226,7 @@ def run_base_forward_case(
 
 def run_varlen_forward_case(
     *,
+    backend: AttentionBackend,
     is_sparse: bool,
     is_causal: bool,
     is_local: bool,
@@ -253,7 +245,7 @@ def run_varlen_forward_case(
     cu_k = make_cu_seqlens(lens_k, device)
     softmax_scale = head_dim**-0.5
 
-    out = flash_attn_varlen_func(
+    out = backend.flash_attn_varlen_func(
         q,
         k,
         v,
@@ -267,7 +259,6 @@ def run_varlen_forward_case(
         is_split_kv=is_split_kv,
         pack_gqa=pack_gqa,
         softmax_scale=softmax_scale,
-        softmax_threshold=_threshold(is_sparse),
         is_autotune=False,
     )
     kind = _kind(is_sparse)
@@ -304,6 +295,7 @@ def _assert_grads(kind: str, tensors, refs) -> None:
 
 def run_base_backward_case(
     *,
+    backend: AttentionBackend,
     is_sparse: bool,
     is_causal: bool,
     is_local: bool,
@@ -317,7 +309,7 @@ def run_base_backward_case(
     k = torch.randn(2, 512, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
     v = torch.randn(2, 512, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
     softmax_scale = head_dim**-0.5
-    out = flash_attn_func(
+    out = backend.flash_attn_func(
         q,
         k,
         v,
@@ -327,7 +319,6 @@ def run_base_backward_case(
         is_split_kv=is_split_kv,
         is_split_qo=is_split_qo,
         softmax_scale=softmax_scale,
-        softmax_threshold=_threshold(is_sparse),
         is_autotune=False,
     )
     dout = torch.randn_like(out)
@@ -351,6 +342,7 @@ def run_base_backward_case(
 
 def run_varlen_backward_case(
     *,
+    backend: AttentionBackend,
     is_sparse: bool,
     is_causal: bool,
     is_local: bool,
@@ -368,7 +360,7 @@ def run_varlen_backward_case(
     cu_q = make_cu_seqlens(lens_q, device)
     cu_k = make_cu_seqlens(lens_k, device)
     softmax_scale = head_dim**-0.5
-    out = flash_attn_varlen_func(
+    out = backend.flash_attn_varlen_func(
         q,
         k,
         v,
@@ -382,7 +374,6 @@ def run_varlen_backward_case(
         is_split_kv=is_split_kv,
         is_split_qo=is_split_qo,
         softmax_scale=softmax_scale,
-        softmax_threshold=_threshold(is_sparse),
         is_autotune=False,
     )
     dout = torch.randn_like(out)
@@ -406,35 +397,12 @@ def run_varlen_backward_case(
     _assert_grads(_kind(is_sparse), (q, k, v), (rq, rk, rv))
 
 
-def _prepare_quant(q, k, v, is_quant: bool):
-    if not is_quant:
-        return q, k, v, {}, q, k, v
-    q_quant, q_scale = _quantize(q)
-    k_quant, k_scale = _quantize(k)
-    v_quant, v_scale = _quantize(v)
-    kwargs = {
-        "is_quant": True,
-        "query_scale": q_scale,
-        "key_scale": k_scale,
-        "value_scale": v_scale,
-    }
-    return (
-        q_quant,
-        k_quant,
-        v_quant,
-        kwargs,
-        q_quant.bfloat16() * q_scale,
-        k_quant.bfloat16() * k_scale,
-        v_quant.bfloat16() * v_scale,
-    )
-
-
 def run_base_decode_case(
     *,
+    backend: AttentionBackend,
     is_sparse: bool,
     is_local: bool,
     use_output_buffers: bool,
-    is_quant: bool,
     head_dim: int,
     dtype: torch.dtype = CORRECTNESS_DTYPE,
 ) -> None:
@@ -442,33 +410,27 @@ def run_base_decode_case(
     q = torch.randn(2, 1, 32, head_dim, device=device, dtype=dtype)
     k = torch.randn(2, 1024, 2, head_dim, device=device, dtype=dtype)
     v = torch.randn_like(k)
-    q_in, k_in, v_in, quant_kwargs, rq, rk, rv = _prepare_quant(q, k, v, is_quant)
-    out_dtype = quant_kwargs.get("query_scale", q).dtype
-    out_buffer = (
-        torch.empty(q.shape, device=device, dtype=out_dtype) if use_output_buffers else None
-    )
+    out_buffer = torch.empty_like(q) if use_output_buffers else None
     lse_buffer = (
         torch.empty(2, 32, 1, device=device, dtype=torch.float32) if use_output_buffers else None
     )
     softmax_scale = head_dim**-0.5
-    out, lse = flash_attn_func(
-        q_in,
-        k_in,
-        v_in,
+    out, lse = backend.flash_attn_func(
+        q,
+        k,
+        v,
         is_local=is_local,
         is_sparse=is_sparse,
         softmax_scale=softmax_scale,
-        softmax_threshold=_threshold(is_sparse),
         out=out_buffer,
         lse=lse_buffer,
         return_lse=True,
         is_autotune=False,
-        **quant_kwargs,
     )
     out_ref = _reference_forward(
-        rq,
-        rk,
-        rv,
+        q,
+        k,
+        v,
         softmax_scale=softmax_scale,
         is_causal=False,
         is_local=is_local,
@@ -482,16 +444,16 @@ def run_base_decode_case(
         name=f"{kind}-base-decode",
         got=out,
         ref=out_ref,
-        rtol=0.15 if is_quant else RTOL,
-        atol=0.15 if is_quant else ATOL,
+        rtol=RTOL,
+        atol=ATOL,
     )
 
 
 def run_varlen_decode_case(
     *,
+    backend: AttentionBackend,
     is_sparse: bool,
     is_local: bool,
-    is_quant: bool,
     head_dim: int,
     dtype: torch.dtype = CORRECTNESS_DTYPE,
 ) -> None:
@@ -501,14 +463,13 @@ def run_varlen_decode_case(
     q = torch.randn(batch_size, 32, head_dim, device=device, dtype=dtype)
     k = torch.randn(sum(lens_k), 2, head_dim, device=device, dtype=dtype)
     v = torch.randn_like(k)
-    q_in, k_in, v_in, quant_kwargs, rq, rk, rv = _prepare_quant(q, k, v, is_quant)
     cu_q = make_cu_seqlens([1] * batch_size, device)
     cu_k = make_cu_seqlens(lens_k, device)
     softmax_scale = head_dim**-0.5
-    out = flash_attn_varlen_func(
-        q_in,
-        k_in,
-        v_in,
+    out = backend.flash_attn_varlen_func(
+        q,
+        k,
+        v,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_k,
         max_seqlen_q=1,
@@ -516,15 +477,13 @@ def run_varlen_decode_case(
         is_local=is_local,
         is_sparse=is_sparse,
         softmax_scale=softmax_scale,
-        softmax_threshold=_threshold(is_sparse),
         is_autotune=False,
-        **quant_kwargs,
     )
     kind = _kind(is_sparse)
     out_ref = _reference_varlen_decode(
-        rq,
-        rk,
-        rv,
+        q,
+        k,
+        v,
         cu_seqlens_k=cu_k,
         softmax_scale=softmax_scale,
         is_local=is_local,
@@ -535,6 +494,6 @@ def run_varlen_decode_case(
         name=f"{kind}-varlen-decode",
         got=out,
         ref=out_ref,
-        rtol=0.15 if is_quant else RTOL,
-        atol=0.15 if is_quant else ATOL,
+        rtol=RTOL,
+        atol=ATOL,
     )
