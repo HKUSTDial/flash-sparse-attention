@@ -12,8 +12,6 @@
 
 Flash-Sparse-Attention is a high-performance trainable sparse attention implementation that combines Flash Attention's memory efficiency with sparse computation for handling extremely long sequences in Transformer models.
 
-> [!NOTE]
-> The CuTe backend ([`flash_sparse_attn.ops.cute`](./flash_sparse_attn/ops/cute)) currently delivers the best performance. A Gluon backend targeting performance parity with CuTe is still a work in progress.
 
 
 # Key Features
@@ -23,39 +21,35 @@ Flash-Sparse-Attention is a high-performance trainable sparse attention implemen
 
 ## Supported Features
 
-- Forward and backward passes for dense attention, sparse attention, and gated attention
+- Forward and backward passes for dense and sparse attention
 - Regular batched inputs and varlen inputs
 - Causal attention and local window attention
-- Arbitrary combinations of Q and KV sequence lengths, with head dimensions up to 256
+- Arbitrary combinations of Q and KV sequence lengths
 - Grouped Query Attention and Multi Query Attention
 - Sparse softmax threshold control
-- Gated attention with gate inputs and configurable gating sparsity
 - Flex Local Window Attention with per-head arbitrary window sizes and local ranges
 - Split-KV for workload balancing in forward and decode workloads
 - Split-QO for workload balancing in backward workloads
-- Fused Quant for low-precision computation on hardware without native FP8 support
-- Top-k gather KV-cache decode
-- Paged Attention
+- Packed GQA for decode workloads
+
+## Backend Support
+
+| Backend | Selection |
+|---|---|
+| Gluon | Default on SM80 and SM90 |
+| Triton | Default on other architectures |
 
 **For complete API documentation, please refer to [here](https://hkustdial.github.io/flash-sparse-attention/)**
-
-## Features We Aim to Support
-
-- KV-Cache Manager
-- [TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE) backend support
-- [Gluon](https://github.com/triton-lang/triton/tree/main/python/triton/experimental/gluon) backend targeting performance parity with CuTe [WIP]
-
 
 # Installation
 
 ## Requirements
 
 - **Linux**: Ubuntu 22.04 or later
-- **Device**: GPU, XPU, NPU, or PPU
+- **Device**: NVIDIA GPU
 - **Python**: 3.12 or later
 - **PyTorch**: 2.5.1 or later
-- **Triton**: 3.6.0 or later
-- **Triton Kernels**: 3.6.0 or later
+- **Triton**: current main branch with Gluon support
 
 ## Install
 
@@ -82,10 +76,7 @@ Below are examples for forward, backward, and decode.
 
 ```python
 import torch
-from flash_sparse_attn.ops.triton.interface import (
-    flash_sparse_attn_func,
-    flash_sparse_attn_with_kvcache_func,
-)
+from flash_sparse_attn import flash_attn_func, flash_attn_varlen_func
 
 dtype = torch.bfloat16
 device = torch.device("cuda")
@@ -94,39 +85,36 @@ batch_size, seqlen, num_heads, num_kv_heads, head_dim = 2, 4096, 32, 8, 128
 
 ### Forward
 
-Combine flex window, split-KV, fused quant, and sparse softmax for maximum performance.
+Combine local, sparse, and split.
 
 ```python
 query = torch.randn(batch_size, seqlen, num_heads, head_dim, dtype=dtype, device=device)
 key = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 value = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 
-output = flash_sparse_attn_func(
+output = flash_attn_func(
     query, key, value,
     is_causal=True,
-    softmax_threshold=1.0,
+    is_sparse=True,
     is_local=True,
-    is_quant=True,
     is_split_kv=True,
 )
 ```
 
 ### Backward
 
-Combine flex window, split-QO, fused quant, and low-contribution skipping for maximum backward performance.
+Combine local, sparse, and split.
 
 ```python
 query = torch.randn(batch_size, seqlen, num_heads, head_dim, dtype=dtype, device=device, requires_grad=True)
 key = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device, requires_grad=True)
 value = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device, requires_grad=True)
 
-output = flash_sparse_attn_func(
+output = flash_attn_func(
     query, key, value,
     is_causal=True,
-    softmax_threshold=1.0,
+    is_sparse=True,
     is_local=True,
-    is_quant=True,
-    is_split_kv=True,
     is_split_qo=True,
 )
 
@@ -135,19 +123,19 @@ output.sum().backward()
 
 ### Decode
 
-Combine flex window, split-KV, fused quant, sparse softmax, packed GQA, and Graph for maximum decode performance.
+Combine local, sparse, and split.
 
 ```python
-query = torch.randn(batch_size, num_heads, head_dim, dtype=dtype, device=device)
+query = torch.randn(batch_size, 1, num_heads, head_dim, dtype=dtype, device=device)
 key = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 value = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 
 def fsa_decode_fn():
-    return flash_sparse_attn_with_kvcache_func(
+    return flash_attn_func(
         query, key, value,
-        softmax_threshold=1.0,
         is_local=True,
-        is_quant=True,
+        is_sparse=True,
+        is_split_kv=True,
     )
 
 # Warmup
@@ -162,6 +150,16 @@ with torch.cuda.graph(graph):
 
 # Replay
 graph.replay()
+```
+
+### Explicit Backend Selection
+
+The package-level import is recommended for normal use. Import a backend directly when comparing
+implementations or when an application requires Triton-only functionality.
+
+```python
+from flash_sparse_attn.ops.gluon.interface import flash_attn_func as gluon_flash_attn_func
+from flash_sparse_attn.ops.triton.interface import flash_attn_func as triton_flash_attn_func
 ```
 
 
@@ -225,39 +223,46 @@ Benchmark scripts are located under [tests](tests/), covering forward, backward,
 
 ```bash
 # Triton backend
-python tests/benchmark_forward.py
+python tests/benchmark_forward.py --backend triton
+
+# Gluon backend
+python tests/benchmark_forward.py --backend gluon
 
 # CuTe backend
 python tests/benchmark_forward_cute.py
-
-# Gluon backend
-# WIP
 ```
 
 ## Backward Performance
 
 ```bash
 # Triton backend
-python tests/benchmark_backward.py
+python tests/benchmark_backward.py --backend triton
+
+# Gluon backend
+python tests/benchmark_backward.py --backend gluon
 
 # CuTe backend
 python tests/benchmark_backward_cute.py
-
-# Gluon backend
-# WIP
 ```
 
 ## Decode Performance
 
 ```bash
 # Triton backend
-python tests/benchmark_decode.py
-
-# CuTe backend
-# WIP
+python tests/benchmark_decode.py --backend triton
 
 # Gluon backend
-# WIP
+python tests/benchmark_decode.py --backend gluon
+
+# CuTe backend
+python tests/benchmark_decode_cute.py
+```
+
+## Correctness Tests
+
+```bash
+python -m pytest tests --backend triton
+python -m pytest tests --backend gluon
 ```
 
 

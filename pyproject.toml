@@ -21,7 +21,7 @@ classifiers = [
 ]
 
 dependencies = [
-  "triton>=3.6.0",
+  "triton @ git+https://github.com/triton-lang/triton.git@main",
 ]
 
 [project.urls]

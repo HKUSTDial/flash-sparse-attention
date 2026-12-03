@@ -40,8 +40,9 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Backend Guide: api_reference.md
+  - 后端指南: api_reference_zh.md
   - API: api.md
-  - HuggingFace Kernel Hub: huggingface_kernels_guide.md
 
 watch:
   - flash_sparse_attn

@@ -1,8 +1,10 @@
 # Flash Sparse Attention
 
-This site is built with MkDocs and mkdocstrings.
+Flash Sparse Attention provides optimized attention implementations.
 
-It combines the existing hand-written project documentation with an auto-generated API reference extracted from Python docstrings.
+Start with the [backend guide](api_reference.md) for backend selection, supported features, usage
+examples, testing, and benchmarking. The [API reference](api.md) is generated from the Triton and
+Gluon Python docstrings.
 
 ## Local Preview
 
@@ -26,7 +28,6 @@ mkdocs build --strict
 
 ## Documentation Layout
 
-- The existing conceptual and usage documentation stays under `docs/`.
-- The API page uses `mkdocstrings` to render Python module docstrings directly from the codebase.
+- [Backend Guide](api_reference.md) documents automatic dispatch and backend capabilities.
 - [Triton API](api.md) documents `flash_sparse_attn.ops.triton.interface`.
 - [Gluon API](api.md) documents `flash_sparse_attn.ops.gluon.interface`.

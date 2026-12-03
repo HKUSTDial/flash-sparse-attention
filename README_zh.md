@@ -20,39 +20,35 @@ Flash-Sparse-Attention 是一个高性能的可训练稀疏注意力实现, 将 
 
 ## 支持的功能
 
-- Dense Attention, Sparse attention 和 Gated attention 的前向与反向
+- Dense Attention 和 Sparse Attention 的前向与反向
 - 常规批次输入与 varlen 输入
 - 因果注意力与局部窗口注意力
-- 任意 Q / KV 序列长度组合, 以及小于等于 256 的头维度
+- 任意 Q / KV 序列长度组合
 - 分组查询注意力和多查询注意力
 - 稀疏 softmax 阈值控制
-- gated attention 支持门控输入, 以及控制门控稀疏程度
 - Flex Local Window Attention 支持逐head的任意窗口大小和局部范围
 - Split-KV 适用于前向和解码的工作负载均衡
 - Split-QO 适用于反向的工作负载均衡
-- Fused Quant 支持非FP8原生支持的硬件使用低精度计算
-- Top-k gather KV-cache 解码
-- 分页注意力
+- PackGQA 适用于解码场景
+
+## 后端支持
+
+| 后端 | 选择方式 |
+|---|---|
+| Gluon | SM80 和 SM90 默认使用 |
+| Triton | 其他架构默认使用 |
 
 **完整API文档请参考 [这里](https://hkustdial.github.io/flash-sparse-attention/)**
-
-## 我们想要支持的功能
-
-- KV-Cache 管理器
-- [TLE](https://github.com/flagos-ai/FlagTree/wiki/TLE) 后端支持
-- [Gluon](https://github.com/triton-lang/triton/tree/main/python/triton/experimental/gluon) 后端支持 [WIP]
-
 
 # 安装
 
 ## 依赖
 
 - **Linux**: Ubuntu 22.04 或更高版本
-- **Device**: GPU, XPU, NPU, 或 PPU
+- **Device**: NVIDIA GPU
 - **Python**: 3.12 或更高版本
 - **PyTorch**: 2.5.1 或更高版本
-- **Triton**: 3.6.0 或更高版本
-- **Triton Kernels**: 3.6.0 或更高版本
+- **Triton**: 支持 Gluon 的最新 main 分支
 
 ## 安装
 
@@ -79,10 +75,7 @@ pip install .
 
 ```python
 import torch
-from flash_sparse_attn.ops.triton.interface import (
-    flash_sparse_attn_func,
-    flash_sparse_attn_with_kvcache_func,
-)
+from flash_sparse_attn import flash_attn_func, flash_attn_varlen_func
 
 dtype = torch.bfloat16
 device = torch.device("cuda")
@@ -91,39 +84,36 @@ batch_size, seqlen, num_heads, num_kv_heads, head_dim = 2, 4096, 32, 8, 128
 
 ### 前向
 
-组合 flex window, split-KV, fused quant, 和 sparse softmax 以获得最大性能。
+组合 local、sparse 和 split。
 
 ```python
 query = torch.randn(batch_size, seqlen, num_heads, head_dim, dtype=dtype, device=device)
 key = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 value = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 
-output = flash_sparse_attn_func(
+output = flash_attn_func(
     query, key, value,
     is_causal=True,
-    softmax_threshold=1.0,
     is_local=True,
-    is_quant=True,
+    is_sparse=True,
     is_split_kv=True,
 )
 ```
 
 ### 反向
 
-组合 flex window, split-QO, split-KV, fused quant, 和 low-contribution skipping 以获得最大反向性能。
+组合 local、sparse 和 split。
 
 ```python
 query = torch.randn(batch_size, seqlen, num_heads, head_dim, dtype=dtype, device=device, requires_grad=True)
 key = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device, requires_grad=True)
 value = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device, requires_grad=True)
 
-output = flash_sparse_attn_func(
+output = flash_attn_func(
     query, key, value,
     is_causal=True,
-    softmax_threshold=1.0,
     is_local=True,
-    is_quant=True,
-    is_split_kv=True,
+    is_sparse=True,
     is_split_qo=True,
 )
 
@@ -132,19 +122,19 @@ output.sum().backward()
 
 ### 解码
 
-组合 flex window, split-KV, fused quant, sparse softmax, packed GQA 和 Graph 以获得最大解码性能。
+组合 local、sparse 和 split。
 
 ```python
-query = torch.randn(batch_size, num_heads, head_dim, dtype=dtype, device=device)
+query = torch.randn(batch_size, 1, num_heads, head_dim, dtype=dtype, device=device)
 key = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 value = torch.randn(batch_size, seqlen, num_kv_heads, head_dim, dtype=dtype, device=device)
 
 def fsa_decode_fn():
-    return flash_sparse_attn_with_kvcache_func(
+    return flash_attn_func(
         query, key, value,
-        softmax_threshold=1.0,
         is_local=True,
-        is_quant=True,
+        is_sparse=True,
+        is_split_kv=True,
     )
 
 # 预热
@@ -159,6 +149,15 @@ with torch.cuda.graph(graph):
 
 # 重放
 graph.replay()
+```
+
+### 显式选择后端
+
+常规使用推荐从 package-level API 导入。需要对比实现或使用 Triton 专用功能时，可以直接导入后端。
+
+```python
+from flash_sparse_attn.ops.gluon.interface import flash_attn_func as gluon_flash_attn_func
+from flash_sparse_attn.ops.triton.interface import flash_attn_func as triton_flash_attn_func
 ```
 
 
@@ -222,39 +221,46 @@ graph.replay()
 
 ```bash
 # Triton backend
-python tests/benchmark_forward.py
+python tests/benchmark_forward.py --backend triton
+
+# Gluon backend
+python tests/benchmark_forward.py --backend gluon
 
 # CuTe backend
 python tests/benchmark_forward_cute.py
-
-# Gluon backend
-# WIP
 ```
 
 ## 反向传播性能
 
 ```bash
 # Triton backend
-python tests/benchmark_backward.py
+python tests/benchmark_backward.py --backend triton
+
+# Gluon backend
+python tests/benchmark_backward.py --backend gluon
 
 # CuTe backend
 python tests/benchmark_backward_cute.py
-
-# Gluon backend
-# WIP
 ```
 
 ## 解码性能
 
 ```bash
 # Triton backend
-python tests/benchmark_decode.py
-
-# CuTe backend
-# WIP
+python tests/benchmark_decode.py --backend triton
 
 # Gluon backend
-# WIP
+python tests/benchmark_decode.py --backend gluon
+
+# CuTe backend
+python tests/benchmark_decode_cute.py
+```
+
+## 正确性测试
+
+```bash
+python -m pytest tests --backend triton
+python -m pytest tests --backend gluon
 ```
 
 

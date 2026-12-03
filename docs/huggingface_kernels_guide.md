@@ -1,5 +1,7 @@
 # HuggingFace Kernel Hub Build Guide
 
+> **Legacy guide:** the current package exports `flash_attn_func` and `flash_attn_varlen_func`.
+
 Package and publish Flash Sparse Attention Triton kernels to [HuggingFace Kernel Hub](https://huggingface.co/docs/kernels/index).
 
 ## Prerequisites
