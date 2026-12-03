@@ -13,9 +13,12 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 @pytest.mark.parametrize("is_split_kv", [False, True])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("pack_gqa", [False, True])
-def test_varlen_forward(is_sparse, is_causal, is_local, is_split_kv, head_dim, pack_gqa):
+def test_varlen_forward(
+    attention_backend, is_sparse, is_causal, is_local, is_split_kv, head_dim, pack_gqa
+):
     set_seed(0)
     run_varlen_forward_case(
+        backend=attention_backend,
         is_sparse=is_sparse,
         is_causal=is_causal,
         is_local=is_local,
