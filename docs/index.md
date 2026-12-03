@@ -11,8 +11,11 @@ Gluon Python docstrings.
 Install the documentation dependencies:
 
 ```bash
-pip install .[docs]
+pip install -r docs/requirements.txt
 ```
+
+This installs only the documentation toolchain. The API reference is parsed statically, so building
+the site does not install PyTorch, Triton, or the package runtime dependencies.
 
 Start the local documentation server:
 
