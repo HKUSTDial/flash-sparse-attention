@@ -1068,22 +1068,46 @@ def _bwd_sm80_kernel(
                 # Toggle the q_stage for the next iteration
                 q_stage = 1 - q_stage
 
+    if not config.IS_SPLIT_QO:
+        # Synchronize to ensure all previous shared-memory reads are complete
+        gl.barrier()
+
     # Store dV
+    if config.IS_SPLIT_QO:
+        rdV = acc_dV
+    else:
+        sV.store(acc_dV.to(sV.dtype))
+        gl.barrier()
+        rdV = sV.load(config.copy_dv_layout)
+    if not EVEN_N and not config.IS_SPLIT_QO:
+        pdV = ptrs_sched.make_dv_predicate(config)
     gdV = ptrs_sched.make_dv_ptrs(config)
     if QHEAD_PER_KVHEAD > 1:
-        gl.atomic_add(gdV, acc_dV, sem="relaxed")
+        gl.atomic_add(
+            gdV, rdV, mask=pdV if not EVEN_N and not config.IS_SPLIT_QO else None, sem="relaxed"
+        )
     else:
-        gl.store(gdV, acc_dV)
+        gl.store(gdV, rdV, mask=pdV if not EVEN_N and not config.IS_SPLIT_QO else None)
 
     # Scale dK
     acc_dK = acc_dK * softmax_scale
 
     # Store dK
+    if config.IS_SPLIT_QO:
+        rdK = acc_dK
+    else:
+        sK.store(acc_dK.to(sK.dtype))
+        gl.barrier()
+        rdK = sK.load(config.copy_dk_layout)
+    if not EVEN_N and not config.IS_SPLIT_QO:
+        pdK = ptrs_sched.make_dk_predicate(config)
     gdK = ptrs_sched.make_dk_ptrs(config)
     if QHEAD_PER_KVHEAD > 1:
-        gl.atomic_add(gdK, acc_dK, sem="relaxed")
+        gl.atomic_add(
+            gdK, rdK, mask=pdK if not EVEN_N and not config.IS_SPLIT_QO else None, sem="relaxed"
+        )
     else:
-        gl.store(gdK, acc_dK)
+        gl.store(gdK, rdK, mask=pdK if not EVEN_N and not config.IS_SPLIT_QO else None)
 
 
 def _flash_attn_backward_sm80(
@@ -1163,8 +1187,8 @@ def _flash_attn_backward_sm80(
     seqlen_q_rounded = (seqlen_q + TILE_M - 1) // TILE_M * TILE_M
     seqlen_k_rounded = (seqlen_k + TILE_N - 1) // TILE_N * TILE_N
     dq = dq if dq is not None else torch.empty_like(q, dtype=dout.dtype)
-    dk = dk if dk is not None else torch.empty_like(k, dtype=dout.dtype)
-    dv = dv if dv is not None else torch.empty_like(v, dtype=dout.dtype)
+    dk = dk if dk is not None else torch.zeros_like(k, dtype=dout.dtype)
+    dv = dv if dv is not None else torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (batch_size, num_heads_q, seqlen_q_rounded),
         dtype=torch.float32,
@@ -1180,16 +1204,17 @@ def _flash_attn_backward_sm80(
         dtype=torch.float32,
         device=q.device,
     )
-    dk_accum = torch.zeros(
-        (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    dv_accum = torch.zeros(
-        (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
+    if is_split_qo:
+        dk_partial = torch.zeros(
+            (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        dv_partial = torch.zeros(
+            (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
 
     # Preprocess
     _flash_attn_bwd_preprocess(
@@ -1219,8 +1244,8 @@ def _flash_attn_backward_sm80(
         dout,
         dpsum,
         dq_accum,
-        dk_accum,
-        dv_accum,
+        dk if not is_split_qo else dk_partial,
+        dv if not is_split_qo else dv_partial,
         window_sizes,
         None,  # cu_seqlens_q
         None,  # cu_seqlens_k
@@ -1245,14 +1270,14 @@ def _flash_attn_backward_sm80(
         dq_accum.stride(-4),
         dq_accum.stride(-3),
         dq_accum.stride(-2),
-        dk_accum.stride(-4) if not is_split_qo else dk_accum.stride(-4),
-        dk_accum.stride(-3),
-        dk_accum.stride(-2),
-        0 if not is_split_qo else dk_accum.stride(0),
-        dv_accum.stride(-4) if not is_split_qo else dv_accum.stride(-4),
-        dv_accum.stride(-3),
-        dv_accum.stride(-2),
-        0 if not is_split_qo else dv_accum.stride(0),
+        dk.stride(-4) if not is_split_qo else dk_partial.stride(-4),
+        dk.stride(-2) if not is_split_qo else dk_partial.stride(-3),
+        dk.stride(-3) if not is_split_qo else dk_partial.stride(-2),
+        0 if not is_split_qo else dk_partial.stride(0),
+        dv.stride(-4) if not is_split_qo else dv_partial.stride(-4),
+        dv.stride(-2) if not is_split_qo else dv_partial.stride(-3),
+        dv.stride(-3) if not is_split_qo else dv_partial.stride(-2),
+        0 if not is_split_qo else dv_partial.stride(0),
         window_sizes.stride(0) if window_sizes is not None else 0,
         seqlen_q,
         seqlen_k,
@@ -1284,16 +1309,17 @@ def _flash_attn_backward_sm80(
         padded_tile_m=TILE_M,
     )
 
-    # Combine partial dK and dV
-    _flash_attn_bwd_combine(
-        dk_partial=dk_accum,
-        dv_partial=dv_accum,
-        dk=dk,
-        dv=dv,
-        seqused_k=seqused_k,
-        padded_tile_n=TILE_N,
-        skip_checks=True,
-    )
+    if is_split_qo:
+        # Combine partial dK and dV
+        _flash_attn_bwd_combine(
+            dk_partial=dk_partial,
+            dv_partial=dv_partial,
+            dk=dk,
+            dv=dv,
+            seqused_k=seqused_k,
+            padded_tile_n=TILE_N,
+            skip_checks=True,
+        )
 
     return dq, dk, dv
 
@@ -1386,8 +1412,8 @@ def _flash_attn_varlen_backward_sm80(
     total_q_rounded = (total_q + batch_size * TILE_M - 1) // TILE_M * TILE_M
     total_k_rounded = (total_k + batch_size * TILE_N - 1) // TILE_N * TILE_N
     dq = dq if dq is not None else torch.empty_like(q, dtype=dout.dtype)
-    dk = dk if dk is not None else torch.empty_like(k, dtype=dout.dtype)
-    dv = dv if dv is not None else torch.empty_like(v, dtype=dout.dtype)
+    dk = dk if dk is not None else torch.zeros_like(k, dtype=dout.dtype)
+    dv = dv if dv is not None else torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (num_heads_q, total_q_rounded),
         dtype=torch.float32,
@@ -1403,16 +1429,17 @@ def _flash_attn_varlen_backward_sm80(
         dtype=torch.float32,
         device=q.device,
     )
-    dk_accum = torch.zeros(
-        (num_splits, num_heads_kv, total_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    dv_accum = torch.zeros(
-        (num_splits, num_heads_kv, total_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
+    if is_split_qo:
+        dk_partial = torch.zeros(
+            (num_splits, num_heads_kv, total_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        dv_partial = torch.zeros(
+            (num_splits, num_heads_kv, total_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
 
     # Preprocess
     _flash_attn_bwd_preprocess(
@@ -1445,8 +1472,8 @@ def _flash_attn_varlen_backward_sm80(
         dout,
         dpsum,
         dq_accum,
-        dk_accum,
-        dv_accum,
+        dk if not is_split_qo else dk_partial,
+        dv if not is_split_qo else dv_partial,
         window_sizes,
         cu_seqlens_q,
         cu_seqlens_k,
@@ -1472,13 +1499,13 @@ def _flash_attn_varlen_backward_sm80(
         dq_accum.stride(-3),
         dq_accum.stride(-2),
         0,
-        dk_accum.stride(-3),
-        dk_accum.stride(-2),
-        0 if not is_split_qo else dk_accum.stride(-4),
+        dk.stride(-2) if not is_split_qo else dk_partial.stride(-3),
+        dk.stride(-3) if not is_split_qo else dk_partial.stride(-2),
+        0 if not is_split_qo else dk_partial.stride(-4),
         0,
-        dv_accum.stride(-3),
-        dv_accum.stride(-2),
-        0 if not is_split_qo else dv_accum.stride(-4),
+        dv.stride(-2) if not is_split_qo else dv_partial.stride(-3),
+        dv.stride(-3) if not is_split_qo else dv_partial.stride(-2),
+        0 if not is_split_qo else dv_partial.stride(-4),
         window_sizes.stride(0) if window_sizes is not None else 0,
         seqlen_q,
         seqlen_k,
@@ -1513,17 +1540,18 @@ def _flash_attn_varlen_backward_sm80(
         padded_tile_m=TILE_M,
     )
 
-    # Combine partial dK and dV
-    _flash_attn_bwd_combine(
-        dk_partial=dk_accum,
-        dv_partial=dv_accum,
-        dk=dk,
-        dv=dv,
-        cu_seqlens_k=cu_seqlens_k,
-        seqused_k=seqused_k,
-        max_seqlen_k=max_seqlen_k,
-        padded_tile_n=TILE_N,
-        skip_checks=True,
-    )
+    if is_split_qo:
+        # Combine partial dK and dV
+        _flash_attn_bwd_combine(
+            dk_partial=dk_partial,
+            dv_partial=dv_partial,
+            dk=dk,
+            dv=dv,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            padded_tile_n=TILE_N,
+            skip_checks=True,
+        )
 
     return dq, dk, dv

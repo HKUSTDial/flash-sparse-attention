@@ -2647,7 +2647,7 @@ class AttnBwdPointerScheduler:
                 stride_batch=stride_dkb,
                 stride_seq=stride_dkn,
                 HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
-                USE_PADDED=True,
+                USE_PADDED=config.IS_SPLIT_QO,
             )
             if dK is not None
             else None
@@ -2661,7 +2661,7 @@ class AttnBwdPointerScheduler:
                 stride_batch=stride_dvb,
                 stride_seq=stride_dvn,
                 HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
-                USE_PADDED=True,
+                USE_PADDED=config.IS_SPLIT_QO,
             )
             if dV is not None
             else None
@@ -2904,8 +2904,12 @@ class AttnBwdPointerScheduler:
             base_ptr=self.dk_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_dkn,
-            offs_mn=config.mma_dk_row_n_offs(),
-            offs_k=config.mma_dk_col_k_offs(),
+            offs_mn=config.copy_dk_row_n_offs()
+            if not config.IS_SPLIT_QO
+            else config.mma_dk_row_n_offs(),
+            offs_k=config.copy_dk_col_k_offs()
+            if not config.IS_SPLIT_QO
+            else config.mma_dk_col_k_offs(),
             TILE_K=config.TILE_K,
             SWAP_AB=SWAP_AB,
         )
@@ -2930,8 +2934,12 @@ class AttnBwdPointerScheduler:
             base_ptr=self.dv_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_dvn,
-            offs_mn=config.mma_dv_row_n_offs(),
-            offs_k=config.mma_dv_col_k_offs(),
+            offs_mn=config.copy_dv_row_n_offs()
+            if not config.IS_SPLIT_QO
+            else config.mma_dv_row_n_offs(),
+            offs_k=config.copy_dv_col_k_offs()
+            if not config.IS_SPLIT_QO
+            else config.mma_dv_col_k_offs(),
             TILE_K=config.TILE_K,
             SWAP_AB=SWAP_AB,
         )
@@ -3060,6 +3068,40 @@ class AttnBwdPointerScheduler:
             actual_seqlen=config.actual_seqlen_q,
             offs_mn=config.copy_do_row_m_offs(),
             TILE_MN=config.TILE_M,
+        )
+
+    @gluon.jit
+    def make_dk_predicate(self, config: AttnBwdConfig) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying dK.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+
+        :return: dK sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=config.n_block,
+            actual_seqlen=config.actual_seqlen_k,
+            offs_mn=config.copy_dk_row_n_offs()[:, None],
+            TILE_MN=config.TILE_N,
+        )
+
+    @gluon.jit
+    def make_dv_predicate(self, config: AttnBwdConfig) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying dV.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+
+        :return: dV sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=config.n_block,
+            actual_seqlen=config.actual_seqlen_k,
+            offs_mn=config.copy_dv_row_n_offs()[:, None],
+            TILE_MN=config.TILE_N,
         )
 
 
