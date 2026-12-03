@@ -1002,7 +1002,7 @@ def _fwd_sm90_kernel(
         empty_o = gl.zeros(
             [TILE_M, TILE_K],
             mOut.dtype.element_ty,
-            mma_o_layout if IS_SPLIT_KV else config.copy_o_layout,
+            config.mma_o_layout if IS_SPLIT_KV else config.copy_o_layout,
         )
         if not EVEN_M:
             pO = ptrs_sched.make_out_predicate(config)
