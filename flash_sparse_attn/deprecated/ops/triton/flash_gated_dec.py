@@ -1,6 +1,7 @@
 from typing import Tuple, Optional
 
 import torch
+from flash_sparse_attn.deprecated.ops.triton import flash_dec_combine
 import triton
 import triton.language as tl
 
@@ -10,7 +11,6 @@ from flash_sparse_attn.ops.triton import (
     cache_utils,
     launch_template,
     launch_grid,
-    flash_dec_combine,
     kernel_repr,
     autotuner,
 )
@@ -25,17 +25,23 @@ from flash_sparse_attn.ops.triton.scheduler import (
 
 
 @triton.jit
-def _dec_inner_sparse_kernel(
+def _dec_inner_gated_kernel(
     config: AttnDecConfig,
     ptrs_sched: AttnDecPointerScheduler,
     mask_sched: AttnMaskScheduler,
     softmax_sched: SoftmaxScheduler,
+    skip_gate_curr,
+    acc_s,
+    acc_o,
     q_tile,
-    k_tile,
+    a_tile,
     topk_indices,
     k_ptrs,
     v_ptrs,
-    acc_o,
+    d_ptrs,
+    a_max,
+    a_min,
+    gate_max,
     row_max,
     row_sum,
     n_block,
@@ -46,65 +52,98 @@ def _dec_inner_sparse_kernel(
     CHECK_INF: tl.constexpr,
 ):
     next_topk_indices = topk_indices
+    skip_gate_next = True
+    if not skip_gate_curr:
+        if config.IS_GATHER_KV:
+            # Apply mask to attention scores
+            acc_s = mask_sched.apply_gather_mask(
+                acc_s=acc_s,
+                topk_indices=topk_indices,
+            )
 
-    # Compute attention scores
-    acc_s = tl.dot(q_tile, k_tile.T)
+        if IS_MASK:
+            # Apply mask to attention scores
+            acc_s = mask_sched.apply_mask(
+                acc_s=acc_s,
+                iter_block=n_block,
+                MASK_LOCAL=MASK_LOCAL,
+                MASK_SINK=MASK_SINK,
+            )
 
-    # Prefetch next key tile
+        # Apply online softmax
+        p, row_max, row_sum, row_scale, skip_softmax = softmax_sched.online_sparse_softmax(
+            acc_s=acc_s,
+            row_max=row_max,
+            row_sum=row_sum,
+            softmax_threshold_log2=config.softmax_threshold_log2,
+            CHECK_INF=CHECK_INF,
+        )
+
+        if not skip_softmax:
+            # Load value tile
+            v_tile = ptrs_sched.load_v(config, v_ptrs, n_block, topk_indices)
+
+            # Rescale output accumulator
+            acc_o = softmax_sched.rescale_o(
+                acc_o=acc_o,
+                row_scale=row_scale,
+            )
+
+            # Update output accumulator
+            acc_o += tl.dot(p.to(v_tile.dtype), v_tile)
+
     if n_block > n_block_min:
         if config.IS_GATHER_KV:
             # Load next topk indices
             next_topk_indices = ptrs_sched.load_topk_indices(config, n_block - 1)
 
-        # Load next key tile
-        k_tile = ptrs_sched.load_k(config, k_ptrs, n_block - 1, next_topk_indices)
+        # Load next delta tile
+        d_tile = ptrs_sched.load_d(config, d_ptrs, n_block - 1, next_topk_indices)
+        d_max = tl.max(d_tile)
+        d_min = tl.min(d_tile)
 
-    if config.IS_GATHER_KV:
-        # Apply mask to attention scores
-        acc_s = mask_sched.apply_gather_mask(
-            acc_s=acc_s,
-            topk_indices=topk_indices,
+        # Check if any gates are active for next tile
+        gate_max, skip_gate_next = softmax_sched.online_gate(
+            a_max=a_max,
+            a_min=a_min,
+            d_max=d_max,
+            d_min=d_min,
+            gate_max=gate_max,
+            gate_threshold_log2=config.gate_threshold_log2,
         )
 
-    if IS_MASK:
-        # Apply mask to attention scores
-        acc_s = mask_sched.apply_mask(
-            acc_s=acc_s,
-            iter_block=n_block,
-            MASK_LOCAL=MASK_LOCAL,
-            MASK_SINK=MASK_SINK,
-        )
+        if not skip_gate_next:
+            # Compute attention gates for next tile
+            acc_s = a_tile[:, None] * d_tile[None, :]
+            if config.IS_LOGSIGMOID_GATE:
+                acc_s = softmax_sched.log_sigmoid(
+                    acc_s=acc_s,
+                )
 
-    # Apply online sparse softmax
-    p, row_max, row_sum, row_scale, skip_softmax = softmax_sched.online_sparse_softmax(
-        acc_s=acc_s,
-        row_max=row_max,
-        row_sum=row_sum,
-        softmax_threshold_log2=config.softmax_threshold_log2,
-        CHECK_INF=CHECK_INF,
+            # Load next key tile
+            k_tile = ptrs_sched.load_k(config, k_ptrs, n_block - 1, next_topk_indices)
+
+            # Compute attention scores for next tile
+            acc_s += tl.dot(q_tile, k_tile.T)
+
+    return (
+        skip_gate_next,
+        acc_s,
+        next_topk_indices,
+        acc_o,
+        gate_max,
+        row_max,
+        row_sum,
     )
 
-    if not skip_softmax:
-        # Load value tile
-        v_tile = ptrs_sched.load_v(config, v_ptrs, n_block, topk_indices)
 
-        # Rescale output accumulator
-        acc_o = softmax_sched.rescale_o(
-            acc_o=acc_o,
-            row_scale=row_scale,
-        )
-
-        # Update output accumulator
-        acc_o += tl.dot(p.to(v_tile.dtype), v_tile)
-
-    return k_tile, next_topk_indices, acc_o, row_max, row_sum
-
-
-@triton.jit(repr=kernel_repr.dec_sparse_repr)
-def _dec_sparse_kernel(
+@triton.jit(repr=kernel_repr.dec_gated_repr)
+def _dec_gated_kernel(
     Q,
     K,
     V,
+    A,
+    D,
     Out,
     Lse,
     softmax_scale,
@@ -113,6 +152,7 @@ def _dec_sparse_kernel(
     value_scale,
     window_sizes,
     softmax_threshold,
+    gate_threshold,
     page_table,
     gather_kv_indices,
     stride_qb,
@@ -124,6 +164,10 @@ def _dec_sparse_kernel(
     stride_vb,
     stride_vh,
     stride_vn,
+    stride_ab,
+    stride_ah,
+    stride_db,
+    stride_dh,
     stride_ob,
     stride_oh,
     stride_om,
@@ -159,6 +203,7 @@ def _dec_sparse_kernel(
     HAS_CU_SEQLENS_K: tl.constexpr,
     HAS_SEQUSED_Q: tl.constexpr,
     HAS_SEQUSED_K: tl.constexpr,
+    IS_LOGSIGMOID_GATE: tl.constexpr,
 ):
     # Create grid index
     grid_idx = AttnDecGridIndex.create(
@@ -181,6 +226,7 @@ def _dec_sparse_kernel(
     config = AttnDecConfig.create(
         softmax_scale=softmax_scale,
         softmax_threshold=softmax_threshold,
+        gate_threshold=gate_threshold,
         query_scale=query_scale,
         key_scale=key_scale,
         value_scale=value_scale,
@@ -203,6 +249,7 @@ def _dec_sparse_kernel(
         IS_QUANT=IS_QUANT,
         IS_PAGED_KV=IS_PAGED_KV,
         IS_GATHER_KV=IS_GATHER_KV,
+        IS_LOGSIGMOID_GATE=IS_LOGSIGMOID_GATE,
         HAS_CU_SEQLENS_Q=HAS_CU_SEQLENS_Q,
         HAS_CU_SEQLENS_K=HAS_CU_SEQLENS_K,
         HAS_SEQUSED_Q=HAS_SEQUSED_Q,
@@ -215,6 +262,8 @@ def _dec_sparse_kernel(
         Q=Q,
         K=K,
         V=V,
+        A=A,
+        D=D,
         PageTable=page_table,
         GatherKVIndices=gather_kv_indices,
         Out=Out,
@@ -232,6 +281,10 @@ def _dec_sparse_kernel(
         stride_vb=stride_vb,
         stride_vh=stride_vh,
         stride_vn=stride_vn,
+        stride_ab=stride_ab,
+        stride_ah=stride_ah,
+        stride_db=stride_db,
+        stride_dh=stride_dh,
         stride_ob=stride_ob,
         stride_oh=stride_oh,
         stride_om=stride_om,
@@ -244,6 +297,7 @@ def _dec_sparse_kernel(
         stride_gb=stride_gb,
         stride_gn=stride_gn,
         IS_PAGED_KV=IS_PAGED_KV,
+        IS_GATED=True,
         HAS_CU_SEQLENS_Q=HAS_CU_SEQLENS_Q,
         HAS_CU_SEQLENS_K=HAS_CU_SEQLENS_K,
     )
@@ -276,8 +330,11 @@ def _dec_sparse_kernel(
     q_ptrs = ptrs_sched.make_q_ptrs(config)
     k_ptrs = ptrs_sched.make_k_ptrs(config)
     v_ptrs = ptrs_sched.make_v_ptrs(config)
+    a_ptrs = ptrs_sched.make_a_ptrs(config)
+    d_ptrs = ptrs_sched.make_d_ptrs(config)
 
     # Initialize accumulators
+    gate_max = tl.full((), float("-inf"), dtype=tl.float32)
     row_max = tl.full((TILE_M,), float("-inf"), dtype=tl.float32)
     row_sum = tl.zeros((TILE_M,), dtype=tl.float32)
     acc_o = tl.zeros((TILE_M, TILE_K), dtype=tl.float32)
@@ -288,26 +345,73 @@ def _dec_sparse_kernel(
     # Load query tile
     q_tile = ptrs_sched.load_q(config, q_ptrs)
 
+    # Load alpha tile
+    a_tile = ptrs_sched.load_a(config, a_ptrs)
+    a_max = tl.max(a_tile)
+    a_min = tl.min(a_tile)
+
     if IS_GATHER_KV:
         # Load topk indices
         topk_indices = ptrs_sched.load_topk_indices(config, block_sched.n_block_max - 1)
 
+    # Load delta tile
+    d_tile = ptrs_sched.load_d(config, d_ptrs, block_sched.n_block_max - 1, topk_indices)
+    d_max = tl.max(d_tile)
+    d_min = tl.min(d_tile)
+
+    # Check if any gates are active for current tile
+    gate_max, skip_gate_curr = softmax_sched.online_gate(
+        a_max=a_max,
+        a_min=a_min,
+        d_max=d_max,
+        d_min=d_min,
+        gate_max=gate_max,
+        gate_threshold_log2=config.gate_threshold_log2,
+    )
+
+    # Initialize skip_gate_curr to False for the first iteration
+    skip_gate_curr = False
+
+    # Compute attention gates for first tile
+    acc_s = a_tile[:, None] * d_tile[None, :]
+    if IS_LOGSIGMOID_GATE:
+        acc_s = softmax_sched.log_sigmoid(
+            acc_s=acc_s,
+        )
+
     # Load key tile
     k_tile = ptrs_sched.load_k(config, k_ptrs, block_sched.n_block_max - 1, topk_indices)
 
+    # Compute attention scores for first tile
+    acc_s += tl.dot(q_tile, k_tile.T)
+
     # Process n_blocks with seqlen masking
     for n_block in tl.range(block_sched.n_block_max - 1, block_sched.n_block_max_no_mask - 1, -1):
-        k_tile, topk_indices, acc_o, row_max, row_sum = _dec_inner_sparse_kernel(
+        (
+            skip_gate_curr,
+            acc_s,
+            topk_indices,
+            acc_o,
+            gate_max,
+            row_max,
+            row_sum,
+        ) = _dec_inner_gated_kernel(
             config=config,
             ptrs_sched=ptrs_sched,
             mask_sched=mask_sched,
             softmax_sched=softmax_sched,
+            skip_gate_curr=skip_gate_curr,
+            acc_s=acc_s,
+            acc_o=acc_o,
             q_tile=q_tile,
-            k_tile=k_tile,
+            a_tile=a_tile,
             topk_indices=topk_indices,
             k_ptrs=k_ptrs,
             v_ptrs=v_ptrs,
-            acc_o=acc_o,
+            d_ptrs=d_ptrs,
+            a_max=a_max,
+            a_min=a_min,
+            gate_max=gate_max,
             row_max=row_max,
             row_sum=row_sum,
             n_block=n_block,
@@ -332,20 +436,61 @@ def _dec_sparse_kernel(
             config, k_ptrs, block_sched.n_block_max_no_mask - 1, topk_indices
         )
 
+        # Load delta tile
+        d_tile = ptrs_sched.load_d(
+            config, d_ptrs, block_sched.n_block_max_no_mask - 1, topk_indices
+        )
+        d_max = tl.max(d_tile)
+        d_min = tl.min(d_tile)
+
+        # Check if any gates are active for current tile
+        gate_max, skip_gate_curr = softmax_sched.online_gate(
+            a_max=a_max,
+            a_min=a_min,
+            d_max=d_max,
+            d_min=d_min,
+            gate_max=gate_max,
+            gate_threshold_log2=config.gate_threshold_log2,
+        )
+
+        # Compute attention gates
+        acc_s = a_tile[:, None] * d_tile[None, :]
+        if IS_LOGSIGMOID_GATE:
+            acc_s = softmax_sched.log_sigmoid(
+                acc_s=acc_s,
+            )
+
+        # Compute attention scores
+        acc_s += tl.dot(q_tile, k_tile.T)
+
         for n_block in tl.range(
             block_sched.n_block_max_no_mask - 1, block_sched.n_block_min - 1, -1
         ):
-            k_tile, topk_indices, acc_o, row_max, row_sum = _dec_inner_sparse_kernel(
+            (
+                skip_gate_curr,
+                acc_s,
+                topk_indices,
+                acc_o,
+                gate_max,
+                row_max,
+                row_sum,
+            ) = _dec_inner_gated_kernel(
                 config=config,
                 ptrs_sched=ptrs_sched,
                 mask_sched=mask_sched,
                 softmax_sched=softmax_sched,
+                skip_gate_curr=skip_gate_curr,
+                acc_s=acc_s,
+                acc_o=acc_o,
                 q_tile=q_tile,
-                k_tile=k_tile,
+                a_tile=a_tile,
                 topk_indices=topk_indices,
                 k_ptrs=k_ptrs,
                 v_ptrs=v_ptrs,
-                acc_o=acc_o,
+                d_ptrs=d_ptrs,
+                a_max=a_max,
+                a_min=a_min,
+                gate_max=gate_max,
                 row_max=row_max,
                 row_sum=row_sum,
                 n_block=n_block,
@@ -362,22 +507,61 @@ def _dec_sparse_kernel(
             # Load key tile
             k_tile = ptrs_sched.load_k(config, k_ptrs, block_sched.n_block_window_max - 1)
 
+            # Load delta tile
+            d_tile = ptrs_sched.load_d(config, d_ptrs, block_sched.n_block_window_max - 1)
+            d_max = tl.max(d_tile)
+            d_min = tl.min(d_tile)
+
+            # Check if any gates are active for current tile
+            gate_max, skip_gate_curr = softmax_sched.online_gate(
+                a_max=a_max,
+                a_min=a_min,
+                d_max=d_max,
+                d_min=d_min,
+                gate_max=gate_max,
+                gate_threshold_log2=config.gate_threshold_log2,
+            )
+
+            # Compute attention gates
+            acc_s = a_tile[:, None] * d_tile[None, :]
+            if IS_LOGSIGMOID_GATE:
+                acc_s = softmax_sched.log_sigmoid(
+                    acc_s=acc_s,
+                )
+
+            # Compute attention scores
+            acc_s += tl.dot(q_tile, k_tile.T)
+
             for n_block in tl.range(
                 block_sched.n_block_window_max - 1,
                 block_sched.n_block_window_max_no_mask - 1,
                 -1,
             ):
-                k_tile, topk_indices, acc_o, row_max, row_sum = _dec_inner_sparse_kernel(
+                (
+                    skip_gate_curr,
+                    acc_s,
+                    topk_indices,
+                    acc_o,
+                    gate_max,
+                    row_max,
+                    row_sum,
+                ) = _dec_inner_gated_kernel(
                     config=config,
                     ptrs_sched=ptrs_sched,
                     mask_sched=mask_sched,
                     softmax_sched=softmax_sched,
+                    skip_gate_curr=skip_gate_curr,
+                    acc_s=acc_s,
+                    acc_o=acc_o,
                     q_tile=q_tile,
-                    k_tile=k_tile,
+                    a_tile=a_tile,
                     topk_indices=topk_indices,
                     k_ptrs=k_ptrs,
                     v_ptrs=v_ptrs,
-                    acc_o=acc_o,
+                    d_ptrs=d_ptrs,
+                    a_max=a_max,
+                    a_min=a_min,
+                    gate_max=gate_max,
                     row_max=row_max,
                     row_sum=row_sum,
                     n_block=n_block,
@@ -393,22 +577,61 @@ def _dec_sparse_kernel(
             # Load key tile
             k_tile = ptrs_sched.load_k(config, k_ptrs, block_sched.n_block_window_max_no_mask - 1)
 
+            # Load delta tile
+            d_tile = ptrs_sched.load_d(config, d_ptrs, block_sched.n_block_window_max_no_mask - 1)
+            d_max = tl.max(d_tile)
+            d_min = tl.min(d_tile)
+
+            # Check if any gates are active for current tile
+            gate_max, skip_gate_curr = softmax_sched.online_gate(
+                a_max=a_max,
+                a_min=a_min,
+                d_max=d_max,
+                d_min=d_min,
+                gate_max=gate_max,
+                gate_threshold_log2=config.gate_threshold_log2,
+            )
+
+            # Compute attention gates
+            acc_s = a_tile[:, None] * d_tile[None, :]
+            if IS_LOGSIGMOID_GATE:
+                acc_s = softmax_sched.log_sigmoid(
+                    acc_s=acc_s,
+                )
+
+            # Compute attention scores
+            acc_s += tl.dot(q_tile, k_tile.T)
+
             for n_block in tl.range(
                 block_sched.n_block_window_max_no_mask - 1,
                 block_sched.n_block_window_min_no_mask - 1,
                 -1,
             ):
-                k_tile, topk_indices, acc_o, row_max, row_sum = _dec_inner_sparse_kernel(
+                (
+                    skip_gate_curr,
+                    acc_s,
+                    topk_indices,
+                    acc_o,
+                    gate_max,
+                    row_max,
+                    row_sum,
+                ) = _dec_inner_gated_kernel(
                     config=config,
                     ptrs_sched=ptrs_sched,
                     mask_sched=mask_sched,
                     softmax_sched=softmax_sched,
+                    skip_gate_curr=skip_gate_curr,
+                    acc_s=acc_s,
+                    acc_o=acc_o,
                     q_tile=q_tile,
-                    k_tile=k_tile,
+                    a_tile=a_tile,
                     topk_indices=topk_indices,
                     k_ptrs=k_ptrs,
                     v_ptrs=v_ptrs,
-                    acc_o=acc_o,
+                    d_ptrs=d_ptrs,
+                    a_max=a_max,
+                    a_min=a_min,
+                    gate_max=gate_max,
                     row_max=row_max,
                     row_sum=row_sum,
                     n_block=n_block,
@@ -424,22 +647,61 @@ def _dec_sparse_kernel(
             # Load key tile
             k_tile = ptrs_sched.load_k(config, k_ptrs, block_sched.n_block_window_min_no_mask - 1)
 
+            # Load delta tile
+            d_tile = ptrs_sched.load_d(config, d_ptrs, block_sched.n_block_window_min_no_mask - 1)
+            d_max = tl.max(d_tile)
+            d_min = tl.min(d_tile)
+
+            # Check if any gates are active for current tile
+            gate_max, skip_gate_curr = softmax_sched.online_gate(
+                a_max=a_max,
+                a_min=a_min,
+                d_max=d_max,
+                d_min=d_min,
+                gate_max=gate_max,
+                gate_threshold_log2=config.gate_threshold_log2,
+            )
+
+            # Compute attention gates
+            acc_s = a_tile[:, None] * d_tile[None, :]
+            if IS_LOGSIGMOID_GATE:
+                acc_s = softmax_sched.log_sigmoid(
+                    acc_s=acc_s,
+                )
+
+            # Compute attention scores
+            acc_s += tl.dot(q_tile, k_tile.T)
+
             for n_block in tl.range(
                 block_sched.n_block_window_min_no_mask - 1,
                 block_sched.n_block_window_min - 1,
                 -1,
             ):
-                k_tile, topk_indices, acc_o, row_max, row_sum = _dec_inner_sparse_kernel(
+                (
+                    skip_gate_curr,
+                    acc_s,
+                    topk_indices,
+                    acc_o,
+                    gate_max,
+                    row_max,
+                    row_sum,
+                ) = _dec_inner_gated_kernel(
                     config=config,
                     ptrs_sched=ptrs_sched,
                     mask_sched=mask_sched,
                     softmax_sched=softmax_sched,
+                    skip_gate_curr=skip_gate_curr,
+                    acc_s=acc_s,
+                    acc_o=acc_o,
                     q_tile=q_tile,
-                    k_tile=k_tile,
+                    a_tile=a_tile,
                     topk_indices=topk_indices,
                     k_ptrs=k_ptrs,
                     v_ptrs=v_ptrs,
-                    acc_o=acc_o,
+                    d_ptrs=d_ptrs,
+                    a_max=a_max,
+                    a_min=a_min,
+                    gate_max=gate_max,
                     row_max=row_max,
                     row_sum=row_sum,
                     n_block=n_block,
@@ -455,22 +717,61 @@ def _dec_sparse_kernel(
             # Load key tile
             k_tile = ptrs_sched.load_k(config, k_ptrs, block_sched.n_block_sink_max - 1)
 
+            # Load delta tile
+            d_tile = ptrs_sched.load_d(config, d_ptrs, block_sched.n_block_sink_max - 1)
+            d_max = tl.max(d_tile)
+            d_min = tl.min(d_tile)
+
+            # Check if any gates are active for current tile
+            gate_max, skip_gate_curr = softmax_sched.online_gate(
+                a_max=a_max,
+                a_min=a_min,
+                d_max=d_max,
+                d_min=d_min,
+                gate_max=gate_max,
+                gate_threshold_log2=config.gate_threshold_log2,
+            )
+
+            # Compute attention gates
+            acc_s = a_tile[:, None] * d_tile[None, :]
+            if IS_LOGSIGMOID_GATE:
+                acc_s = softmax_sched.log_sigmoid(
+                    acc_s=acc_s,
+                )
+
+            # Compute attention scores
+            acc_s += tl.dot(q_tile, k_tile.T)
+
             for n_block in tl.range(
                 block_sched.n_block_sink_max - 1,
                 block_sched.n_block_sink_min - 1,
                 -1,
             ):
-                k_tile, topk_indices, acc_o, row_max, row_sum = _dec_inner_sparse_kernel(
+                (
+                    skip_gate_curr,
+                    acc_s,
+                    topk_indices,
+                    acc_o,
+                    gate_max,
+                    row_max,
+                    row_sum,
+                ) = _dec_inner_gated_kernel(
                     config=config,
                     ptrs_sched=ptrs_sched,
                     mask_sched=mask_sched,
                     softmax_sched=softmax_sched,
+                    skip_gate_curr=skip_gate_curr,
+                    acc_s=acc_s,
+                    acc_o=acc_o,
                     q_tile=q_tile,
-                    k_tile=k_tile,
+                    a_tile=a_tile,
                     topk_indices=topk_indices,
                     k_ptrs=k_ptrs,
                     v_ptrs=v_ptrs,
-                    acc_o=acc_o,
+                    d_ptrs=d_ptrs,
+                    a_max=a_max,
+                    a_min=a_min,
+                    gate_max=gate_max,
                     row_max=row_max,
                     row_sum=row_sum,
                     n_block=n_block,
@@ -501,31 +802,35 @@ def _dec_sparse_kernel(
     ptrs_sched.store_out(config, out_ptrs, acc_o)
 
 
-_dec_sparse_kernel = cache_utils.wrap_kernel(_dec_sparse_kernel)
+_dec_gated_kernel = cache_utils.wrap_kernel(_dec_gated_kernel)
 
 
-_dec_sparse_kernel_autotuned = {}
+_dec_gated_kernel_autotuned = {}
 
 
 def _get_autotuned_kernel(tile_n=None):
-    global _dec_sparse_kernel_autotuned
-    if tile_n not in _dec_sparse_kernel_autotuned:
-        jit_kernel = _dec_sparse_kernel._kernel
-        autotuned = autotuner.make_dec_sparse_autotuned_kernel(jit_kernel, tile_n=tile_n)
-        _dec_sparse_kernel_autotuned[tile_n] = autotuner.AutotunedKernel(autotuned)
-    return _dec_sparse_kernel_autotuned[tile_n]
+    global _dec_gated_kernel_autotuned
+    if tile_n not in _dec_gated_kernel_autotuned:
+        jit_kernel = _dec_gated_kernel._kernel
+        autotuned = autotuner.make_dec_gated_autotuned_kernel(jit_kernel, tile_n=tile_n)
+        _dec_gated_kernel_autotuned[tile_n] = autotuner.AutotunedKernel(autotuned)
+    return _dec_gated_kernel_autotuned[tile_n]
 
 
-def _flash_sparse_attn_decode(
+def _flash_gated_attn_decode(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
+    alpha: torch.Tensor,
+    delta: torch.Tensor,
     softmax_scale: float = None,
     query_scale: Optional[torch.Tensor] = None,
     key_scale: Optional[torch.Tensor] = None,
     value_scale: Optional[torch.Tensor] = None,
     window_sizes: Optional[torch.Tensor] = None,
     softmax_threshold: float = None,
+    gate_threshold: float = None,
+    is_logsigmoid_gate: bool = True,
     is_local: bool = False,
     is_quant: bool = False,
     num_splits: Optional[int] = None,
@@ -552,6 +857,7 @@ def _flash_sparse_attn_decode(
     topk_seqlen_k = gather_kv_indices.shape[-1] if is_gather_kv else seqlen_k
     softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / (head_dim**0.5)
     softmax_threshold = softmax_threshold if softmax_threshold is not None else 1.0
+    gate_threshold = gate_threshold if gate_threshold is not None else 1.0 / seqlen_k
     qhead_per_kvhead = num_heads_q // num_heads_kv
     if is_local and window_sizes is None:
         window_sizes = utils.window_sizes_heuristic(seqlen_k, num_heads_kv, device)
@@ -561,6 +867,8 @@ def _flash_sparse_attn_decode(
             query,
             key,
             value,
+            alpha=alpha,
+            delta=delta,
             query_scale=query_scale,
             key_scale=key_scale,
             value_scale=value_scale,
@@ -582,7 +890,7 @@ def _flash_sparse_attn_decode(
 
     launch_config = None
     if not is_autotune:
-        kernel = _dec_sparse_kernel
+        kernel = _dec_gated_kernel
         TILE_M, TILE_N = (
             tile_mn
             if tile_mn is not None
@@ -595,7 +903,7 @@ def _flash_sparse_attn_decode(
     else:
         launch_config = launch_template.load_launch_config(
             device=device,
-            kernel_name="dec_sparse",
+            kernel_name="dec_gated",
             seqlen_q=1,
             seqlen_k=topk_seqlen_k if is_gather_kv else seqlen_k,
             tile_k=TILE_K,
@@ -605,7 +913,7 @@ def _flash_sparse_attn_decode(
             is_quant=is_quant,
         )
         if launch_config is not None:
-            kernel = _dec_sparse_kernel
+            kernel = _dec_gated_kernel
             TILE_M, TILE_N, num_warps, num_stages, num_ctas = launch_config
         else:
             kernel = _get_autotuned_kernel(page_size if page_table is not None else None)
@@ -657,6 +965,8 @@ def _flash_sparse_attn_decode(
         query,
         key,
         value,
+        alpha,
+        delta,
         out_partial,
         lse_partial,
         softmax_scale,
@@ -665,6 +975,7 @@ def _flash_sparse_attn_decode(
         value_scale,
         window_sizes,
         softmax_threshold,
+        gate_threshold,
         page_table,
         gather_kv_indices,
         query.stride(0),
@@ -676,6 +987,10 @@ def _flash_sparse_attn_decode(
         value.stride(0),
         value.stride(-2),
         value.stride(-3),
+        alpha.stride(0),
+        1,
+        delta.stride(0),
+        delta.stride(-2),
         out_partial.stride(1),
         out_partial.stride(-2),
         1,
@@ -711,6 +1026,7 @@ def _flash_sparse_attn_decode(
         HAS_CU_SEQLENS_K=False,
         HAS_SEQUSED_Q=False,
         HAS_SEQUSED_K=seqused_k is not None,
+        IS_LOGSIGMOID_GATE=is_logsigmoid_gate,
         num_warps=num_warps,
         num_stages=num_stages,
         num_ctas=num_ctas,
@@ -723,7 +1039,7 @@ def _flash_sparse_attn_decode(
         if best is not None:
             launch_template.store_launch_config(
                 device=device,
-                kernel_name="dec_sparse",
+                kernel_name="dec_gated",
                 seqlen_q=1,
                 seqlen_k=topk_seqlen_k if is_gather_kv else seqlen_k,
                 tile_k=TILE_K,
@@ -744,10 +1060,12 @@ def _flash_sparse_attn_decode(
     return out, lse
 
 
-def _flash_sparse_attn_varlen_decode(
+def _flash_gated_attn_varlen_decode(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
+    alpha: torch.Tensor,
+    delta: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
     max_seqlen_k: int,
     softmax_scale: float = None,
@@ -756,6 +1074,8 @@ def _flash_sparse_attn_varlen_decode(
     value_scale: Optional[torch.Tensor] = None,
     window_sizes: Optional[torch.Tensor] = None,
     softmax_threshold: float = None,
+    gate_threshold: float = None,
+    is_logsigmoid_gate: bool = True,
     is_local: bool = False,
     is_quant: bool = False,
     seqused_k: Optional[torch.Tensor] = None,
@@ -775,6 +1095,7 @@ def _flash_sparse_attn_varlen_decode(
     topk_seqlen_k = gather_kv_indices.shape[-1] if gather_kv_indices is not None else seqlen_k
     softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / (head_dim**0.5)
     softmax_threshold = softmax_threshold if softmax_threshold is not None else 1.0
+    gate_threshold = gate_threshold if gate_threshold is not None else 1.0 / seqlen_k
     qhead_per_kvhead = num_heads_q // num_heads_kv
     if is_local and window_sizes is None:
         window_sizes = utils.window_sizes_heuristic(seqlen_k, num_heads_kv, device)
@@ -784,6 +1105,8 @@ def _flash_sparse_attn_varlen_decode(
             query,
             key,
             value,
+            alpha=alpha,
+            delta=delta,
             query_scale=query_scale,
             key_scale=key_scale,
             value_scale=value_scale,
@@ -801,13 +1124,13 @@ def _flash_sparse_attn_varlen_decode(
 
     launch_config = None
     if not is_autotune:
-        kernel = _dec_sparse_kernel
+        kernel = _dec_gated_kernel
         TILE_M, TILE_N = tile_mn if tile_mn is not None else (16, 64)
         num_warps, num_stages, num_ctas = 4, 1, 1
     else:
         launch_config = launch_template.load_launch_config(
             device=device,
-            kernel_name="dec_sparse",
+            kernel_name="dec_gated",
             seqlen_q=1,
             seqlen_k=seqlen_k if gather_kv_indices is None else topk_seqlen_k,
             tile_k=TILE_K,
@@ -816,7 +1139,7 @@ def _flash_sparse_attn_varlen_decode(
             is_quant=is_quant,
         )
         if launch_config is not None:
-            kernel = _dec_sparse_kernel
+            kernel = _dec_gated_kernel
             TILE_M, TILE_N, num_warps, num_stages, num_ctas = launch_config
         else:
             kernel = _get_autotuned_kernel()
@@ -868,6 +1191,8 @@ def _flash_sparse_attn_varlen_decode(
         query,
         key,
         value,
+        alpha,
+        delta,
         out_partial,
         lse_partial,
         softmax_scale,
@@ -876,6 +1201,7 @@ def _flash_sparse_attn_varlen_decode(
         value_scale,
         window_sizes,
         softmax_threshold,
+        gate_threshold,
         None,
         gather_kv_indices,
         query.stride(0),
@@ -887,6 +1213,10 @@ def _flash_sparse_attn_varlen_decode(
         0,
         value.stride(-2),
         value.stride(0),
+        alpha.stride(0),
+        1,
+        0,
+        delta.stride(-2),
         out_partial.stride(1),
         out_partial.stride(-2),
         1,
@@ -922,6 +1252,7 @@ def _flash_sparse_attn_varlen_decode(
         HAS_CU_SEQLENS_K=True,
         HAS_SEQUSED_Q=False,
         HAS_SEQUSED_K=seqused_k is not None,
+        IS_LOGSIGMOID_GATE=is_logsigmoid_gate,
         num_warps=num_warps,
         num_stages=num_stages,
         num_ctas=num_ctas,
@@ -932,7 +1263,7 @@ def _flash_sparse_attn_varlen_decode(
         if best is not None:
             launch_template.store_launch_config(
                 device=device,
-                kernel_name="dec_sparse",
+                kernel_name="dec_gated",
                 seqlen_q=1,
                 seqlen_k=seqlen_k if gather_kv_indices is None else topk_seqlen_k,
                 tile_k=TILE_K,

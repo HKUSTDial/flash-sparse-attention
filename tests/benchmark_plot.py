@@ -57,9 +57,7 @@ def _field_to_label(field_name: str) -> str:
 
 def _discover_active_series(ok: list):
     result_cls = type(ok[0])
-    ms_fields = [
-        f.name for f in dataclasses.fields(result_cls) if f.name.endswith("_ms")
-    ]
+    ms_fields = [f.name for f in dataclasses.fields(result_cls) if f.name.endswith("_ms")]
 
     baseline = [f for f in ms_fields if not f.startswith("fsa")]
     fsa = [f for f in ms_fields if f.startswith("fsa")]
@@ -98,9 +96,7 @@ def _normalize_device_name(device_name: str) -> str:
 
 def _get_device_name() -> str | None:
     if torch.cuda.is_available():
-        return _normalize_device_name(
-            torch.cuda.get_device_name(torch.cuda.current_device())
-        )
+        return _normalize_device_name(torch.cuda.get_device_name(torch.cuda.current_device()))
     return None
 
 

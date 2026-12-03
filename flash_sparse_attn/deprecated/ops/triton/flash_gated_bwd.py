@@ -7,11 +7,11 @@ import triton.language as tl
 
 from flash_sparse_attn.ops.triton import (
     assert_inputs,
+    softmax,
     utils,
     cache_utils,
     launch_template,
     launch_grid,
-    activations,
     flash_bwd_preprocess,
     flash_bwd_postprocess,
     kernel_repr,
@@ -124,7 +124,7 @@ def _bwd_inner_gated_kernel(
 
         if not skip_softmax:
             # Compute attention weights
-            p = activations.exp2(p_log2).to(q_tile.dtype)
+            p = softmax.exp2(p_log2).to(q_tile.dtype)
 
             # Load output gradients tile
             do_tile = ptrs_sched.load_do(config, do_ptrs, m_block)

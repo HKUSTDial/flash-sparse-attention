@@ -35,9 +35,7 @@ class BwdCuteBenchmarkResult:
     error_message: Optional[str] = None
 
 
-def benchmark_fa_backward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_fa_backward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -66,9 +64,7 @@ def benchmark_fa_backward(
         return None
 
 
-def benchmark_cudnn_backward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cudnn_backward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -97,9 +93,7 @@ def benchmark_cudnn_backward(
         return None
 
 
-def benchmark_cute_base_backward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_base_backward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -133,9 +127,7 @@ def benchmark_cute_base_backward(
         return None
 
 
-def benchmark_cute_causal_backward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_causal_backward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -169,9 +161,7 @@ def benchmark_cute_causal_backward(
         return None
 
 
-def benchmark_cute_window_backward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_window_backward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -245,9 +235,7 @@ def benchmark_cute_threshold_backward(
         return None
 
 
-def benchmark_cute_all_backward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_all_backward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -383,9 +371,7 @@ def main() -> None:
     )
 
     results: List[BwdCuteBenchmarkResult] = []
-    print(
-        f"Running {len(configs)} backward (CuTe) benchmark configurations on {device_name}..."
-    )
+    print(f"Running {len(configs)} backward (CuTe) benchmark configurations on {device_name}...")
     for cfg in tqdm(configs, desc="Benchmarking backward (CuTe)"):
         results.append(run_benchmark(cfg))
 

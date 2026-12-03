@@ -4,21 +4,21 @@ from typing import List, Optional
 import traceback
 
 import torch
-from torch.nn.attention import sdpa_kernel, SDPBackend
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from tabulate import tabulate
 from tqdm import tqdm
 from triton.testing import do_bench
 
-from flash_sparse_attn.ops.triton.interface import flash_sparse_attn_func
-from flash_sparse_attn.ops.triton import quant
+from benchmark_plot import plot_benchmark_results
+from flash_sparse_attn.ops.triton.interface import flash_attn_func
 from flash_sparse_attn.ops.triton.utils import window_sizes_heuristic
 from test_utils import (
     BenchmarkConfig,
     format_ms,
     generate_inputs,
     generate_train_configs,
+    quantize_fp8,
 )
-from benchmark_plot import plot_benchmark_results
 
 
 @dataclass(frozen=True)
@@ -35,52 +35,51 @@ class FwdBenchmarkResult:
     error_message: Optional[str] = None
 
 
+def _benchmark_sdpa_forward(
+    cfg: BenchmarkConfig,
+    backend: SDPBackend,
+    device: str = "cuda",
+) -> Optional[float]:
+    q, k, v = generate_inputs(
+        cfg,
+        input_source="synthetic_llm",
+        device=device,
+        dtype=torch.bfloat16,
+        layout="bhsd",
+    )
+    try:
+        with sdpa_kernel(backend):
+
+            def fn():
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    is_causal=cfg.is_causal,
+                    enable_gqa=True,
+                )
+
+            return do_bench(fn, warmup=20, rep=100)
+    except Exception:
+        return None
+
+
 def benchmark_fa_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
-    q, k, v = generate_inputs(
-        cfg,
-        input_source="synthetic_llm",
-        device=device,
-        dtype=torch.bfloat16,
-        layout="bhsd",
-    )
-    try:
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-
-            def fn():
-                torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, is_causal=cfg.is_causal, enable_gqa=True
-                )
-
-            return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
+    return _benchmark_sdpa_forward(cfg, SDPBackend.FLASH_ATTENTION, device)
 
 
-def benchmark_cudnn_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
-    q, k, v = generate_inputs(
-        cfg,
-        input_source="synthetic_llm",
-        device=device,
-        dtype=torch.bfloat16,
-        layout="bhsd",
-    )
-    try:
-        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-
-            def fn():
-                torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, is_causal=cfg.is_causal, enable_gqa=True
-                )
-
-            return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
+def benchmark_cudnn_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_sdpa_forward(cfg, SDPBackend.CUDNN_ATTENTION, device)
 
 
-def benchmark_fsa_base_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
+def _benchmark_fsa_forward(
+    cfg: BenchmarkConfig,
+    *,
+    is_local: bool = False,
+    is_sparse: bool = False,
+    is_split_kv: bool = False,
+    is_quant: bool = False,
+    device: str = "cuda",
 ) -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
@@ -89,66 +88,43 @@ def benchmark_fsa_base_forward(
         dtype=torch.bfloat16,
         layout="bshd",
     )
-    softmax_scale = cfg.head_dim**-0.5
-    try:
-
-        def fn():
-            flash_sparse_attn_func(
-                q,
-                k,
-                v,
-                is_causal=cfg.is_causal,
-                softmax_scale=softmax_scale,
-                query_scale=None,
-                key_scale=None,
-                value_scale=None,
-                window_sizes=None,
-                softmax_threshold=0.0,
-                is_local=False,
-                is_quant=False,
-                is_split_kv=False,
-                is_autotune=True,
-                skip_checks=True,
-            )
-
-        return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
-
-
-def benchmark_fsa_window_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
-    q, k, v = generate_inputs(
-        cfg,
-        input_source="synthetic_llm",
-        device=device,
-        dtype=torch.bfloat16,
-        layout="bshd",
-    )
-    softmax_scale = cfg.head_dim**-0.5
-    window_sizes = window_sizes_heuristic(
-        cfg.seqlen_k, cfg.num_kv_heads, device=torch.device(device)
+    kwargs = {}
+    if is_quant:
+        q, query_scale = quantize_fp8(q)
+        k, key_scale = quantize_fp8(k)
+        v, value_scale = quantize_fp8(v)
+        kwargs.update(
+            query_scale=query_scale,
+            key_scale=key_scale,
+            value_scale=value_scale,
+        )
+    window_sizes = (
+        window_sizes_heuristic(
+            cfg.seqlen_k,
+            cfg.num_kv_heads,
+            device=torch.device(device),
+        )
+        if is_local
+        else None
     )
     try:
 
         def fn():
-            flash_sparse_attn_func(
+            return flash_attn_func(
                 q,
                 k,
                 v,
                 is_causal=cfg.is_causal,
-                softmax_scale=softmax_scale,
-                query_scale=None,
-                key_scale=None,
-                value_scale=None,
+                is_local=is_local,
+                is_sparse=is_sparse,
+                is_split_kv=is_split_kv,
+                is_quant=is_quant,
+                softmax_scale=cfg.head_dim**-0.5,
                 window_sizes=window_sizes,
-                softmax_threshold=0.0,
-                is_local=True,
-                is_quant=False,
-                is_split_kv=False,
+                softmax_threshold=1.0 if is_sparse else None,
                 is_autotune=True,
                 skip_checks=True,
+                **kwargs,
             )
 
         return do_bench(fn, warmup=20, rep=100)
@@ -156,191 +132,54 @@ def benchmark_fsa_window_forward(
         return None
 
 
-def benchmark_fsa_split_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
-    q, k, v = generate_inputs(
+def benchmark_fsa_base_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_fsa_forward(cfg, device=device)
+
+
+def benchmark_fsa_window_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_fsa_forward(cfg, is_local=True, device=device)
+
+
+def benchmark_fsa_split_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_fsa_forward(cfg, is_split_kv=True, device=device)
+
+
+def benchmark_fsa_quant_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_fsa_forward(cfg, is_quant=True, device=device)
+
+
+def benchmark_fsa_skip_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_fsa_forward(cfg, is_sparse=True, device=device)
+
+
+def benchmark_fsa_all_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
+    return _benchmark_fsa_forward(
         cfg,
-        input_source="synthetic_llm",
+        is_local=True,
+        is_sparse=True,
+        is_split_kv=True,
+        is_quant=True,
         device=device,
-        dtype=torch.bfloat16,
-        layout="bshd",
     )
-    softmax_scale = cfg.head_dim**-0.5
-    try:
-
-        def fn():
-            flash_sparse_attn_func(
-                q,
-                k,
-                v,
-                is_causal=cfg.is_causal,
-                softmax_scale=softmax_scale,
-                query_scale=None,
-                key_scale=None,
-                value_scale=None,
-                window_sizes=None,
-                softmax_threshold=0.0,
-                is_local=False,
-                is_quant=False,
-                is_split_kv=True,
-                is_autotune=True,
-                skip_checks=True,
-            )
-
-        return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
-
-
-def benchmark_fsa_quant_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
-    q, k, v = generate_inputs(
-        cfg,
-        input_source="synthetic_llm",
-        device=device,
-        dtype=torch.bfloat16,
-        layout="bshd",
-    )
-    q_quant, q_scale = quant.quantize_fp8(q)
-    k_quant, k_scale = quant.quantize_fp8(k)
-    v_quant, v_scale = quant.quantize_fp8(v)
-    softmax_scale = cfg.head_dim**-0.5
-    try:
-
-        def fn():
-            flash_sparse_attn_func(
-                q_quant,
-                k_quant,
-                v_quant,
-                is_causal=cfg.is_causal,
-                softmax_scale=softmax_scale,
-                query_scale=q_scale,
-                key_scale=k_scale,
-                value_scale=v_scale,
-                window_sizes=None,
-                softmax_threshold=0.0,
-                is_local=False,
-                is_quant=True,
-                is_split_kv=False,
-                is_autotune=True,
-                skip_checks=True,
-            )
-
-        return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
-
-
-def benchmark_fsa_skip_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
-    q, k, v = generate_inputs(
-        cfg,
-        input_source="synthetic_llm",
-        device=device,
-        dtype=torch.bfloat16,
-        layout="bshd",
-    )
-    softmax_scale = cfg.head_dim**-0.5
-    softmax_threshold = 1.0
-    try:
-
-        def fn():
-            flash_sparse_attn_func(
-                q,
-                k,
-                v,
-                is_causal=cfg.is_causal,
-                softmax_scale=softmax_scale,
-                query_scale=None,
-                key_scale=None,
-                value_scale=None,
-                window_sizes=None,
-                softmax_threshold=softmax_threshold,
-                is_local=False,
-                is_quant=False,
-                is_split_kv=False,
-                is_autotune=True,
-                skip_checks=True,
-            )
-
-        return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
-
-
-def benchmark_fsa_all_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
-    q, k, v = generate_inputs(
-        cfg,
-        input_source="synthetic_llm",
-        device=device,
-        dtype=torch.bfloat16,
-        layout="bshd",
-    )
-    q_quant, q_scale = quant.quantize_fp8(q)
-    k_quant, k_scale = quant.quantize_fp8(k)
-    v_quant, v_scale = quant.quantize_fp8(v)
-    softmax_scale = cfg.head_dim**-0.5
-    softmax_threshold = 1.0
-    window_sizes = window_sizes_heuristic(
-        cfg.seqlen_k, cfg.num_kv_heads, device=torch.device(device)
-    )
-    try:
-
-        def fn():
-            flash_sparse_attn_func(
-                q_quant,
-                k_quant,
-                v_quant,
-                is_causal=cfg.is_causal,
-                softmax_scale=softmax_scale,
-                query_scale=q_scale,
-                key_scale=k_scale,
-                value_scale=v_scale,
-                window_sizes=window_sizes,
-                softmax_threshold=softmax_threshold,
-                is_local=True,
-                is_quant=True,
-                is_split_kv=True,
-                is_autotune=True,
-                skip_checks=True,
-            )
-
-        return do_bench(fn, warmup=20, rep=100)
-    except Exception:
-        return None
 
 
 def run_benchmark(cfg: BenchmarkConfig) -> FwdBenchmarkResult:
     try:
-        fa_ms = benchmark_fa_forward(cfg)
-        cudnn_ms = benchmark_cudnn_forward(cfg)
-        base_ms = benchmark_fsa_base_forward(cfg)
-        local_ms = benchmark_fsa_window_forward(cfg)
-        split_ms = benchmark_fsa_split_forward(cfg)
-        quant_ms = benchmark_fsa_quant_forward(cfg)
-        threshold_ms = benchmark_fsa_skip_forward(cfg)
-        all_ms = benchmark_fsa_all_forward(cfg)
-
         return FwdBenchmarkResult(
             config=cfg,
-            fa_ms=fa_ms,
-            cudnn_ms=cudnn_ms,
-            fsa_base_ms=base_ms,
-            fsa_window_ms=local_ms,
-            fsa_split_ms=split_ms,
-            fsa_quant_ms=quant_ms,
-            fsa_skip_ms=threshold_ms,
-            fsa_all_ms=all_ms,
+            fa_ms=benchmark_fa_forward(cfg),
+            cudnn_ms=benchmark_cudnn_forward(cfg),
+            fsa_base_ms=benchmark_fsa_base_forward(cfg),
+            fsa_window_ms=benchmark_fsa_window_forward(cfg),
+            fsa_split_ms=benchmark_fsa_split_forward(cfg),
+            fsa_quant_ms=benchmark_fsa_quant_forward(cfg),
+            fsa_skip_ms=benchmark_fsa_skip_forward(cfg),
+            fsa_all_ms=benchmark_fsa_all_forward(cfg),
         )
-    except Exception as e:
+    except Exception as exc:
         return FwdBenchmarkResult(
             config=cfg,
-            error_message=f"{type(e).__name__}: {e}\n{traceback.format_exc()}",
+            error_message=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
         )
 
 
@@ -363,45 +202,31 @@ def print_results(results: List[FwdBenchmarkResult]) -> None:
         "FSA All",
     ]
     rows = []
-    for r in results:
-        if r.error_message:
-            rows.append(
-                [
-                    r.config.batch_size,
-                    r.config.num_heads,
-                    r.config.num_kv_heads,
-                    r.config.head_dim,
-                    r.config.seqlen_q,
-                    r.config.seqlen_k,
-                    r.config.is_causal,
-                    "ERR",
-                    "ERR",
-                    "ERR",
-                    "ERR",
-                    "ERR",
-                    "ERR",
-                    "ERR",
-                    "ERR",
-                ]
-            )
+    for result in results:
+        config = result.config
+        prefix = [
+            config.batch_size,
+            config.num_heads,
+            config.num_kv_heads,
+            config.head_dim,
+            config.seqlen_q,
+            config.seqlen_k,
+            config.is_causal,
+        ]
+        if result.error_message:
+            rows.append(prefix + ["ERR"] * 8)
         else:
             rows.append(
-                [
-                    r.config.batch_size,
-                    r.config.num_heads,
-                    r.config.num_kv_heads,
-                    r.config.head_dim,
-                    r.config.seqlen_q,
-                    r.config.seqlen_k,
-                    r.config.is_causal,
-                    format_ms(r.fa_ms),
-                    format_ms(r.cudnn_ms),
-                    format_ms(r.fsa_base_ms),
-                    format_ms(r.fsa_window_ms),
-                    format_ms(r.fsa_split_ms),
-                    format_ms(r.fsa_quant_ms),
-                    format_ms(r.fsa_skip_ms),
-                    format_ms(r.fsa_all_ms),
+                prefix
+                + [
+                    format_ms(result.fa_ms),
+                    format_ms(result.cudnn_ms),
+                    format_ms(result.fsa_base_ms),
+                    format_ms(result.fsa_window_ms),
+                    format_ms(result.fsa_split_ms),
+                    format_ms(result.fsa_quant_ms),
+                    format_ms(result.fsa_skip_ms),
+                    format_ms(result.fsa_all_ms),
                 ]
             )
     print(tabulate(rows, headers=headers, tablefmt="github"))
@@ -413,31 +238,18 @@ def main() -> None:
         return
 
     torch.manual_seed(0)
-    device_name = torch.cuda.get_device_name(0)
-
-    batch_sizes = [1]
-    num_heads = [32]
-    num_kv_heads = [8]
-    seqlens = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072]
-    head_dims = [128]
-    is_causal = True
-
     configs = generate_train_configs(
-        batch_sizes,
-        num_heads,
-        seqlens,
-        head_dims,
-        is_causal,
-        num_kv_heads=num_kv_heads,
+        batch_sizes=[1],
+        num_heads=[32],
+        num_kv_heads=[8],
+        seqlens=[1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072],
+        head_dims=[128],
+        is_causal=True,
     )
 
-    results: List[FwdBenchmarkResult] = []
-    print(
-        f"Running {len(configs)} forward benchmark configurations on {device_name}..."
-    )
-    for cfg in tqdm(configs, desc="Benchmarking forward"):
-        results.append(run_benchmark(cfg))
-
+    device_name = torch.cuda.get_device_name(0)
+    print(f"Running {len(configs)} forward benchmark configurations on {device_name}...")
+    results = [run_benchmark(config) for config in tqdm(configs, desc="Benchmarking forward")]
     print_results(results)
     plot_benchmark_results(results, phase="forward")
 
