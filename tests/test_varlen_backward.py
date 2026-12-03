@@ -7,7 +7,9 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 
 
 @pytest.mark.parametrize("is_sparse", [False, True], ids=["dense", "sparse"])
-@pytest.mark.parametrize("is_causal,is_local", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize(
+    "is_causal,is_local", [(False, False), (True, False), (False, True), (True, True)]
+)
 @pytest.mark.parametrize("is_split_kv", [False, True])
 @pytest.mark.parametrize("is_split_qo", [False, True])
 @pytest.mark.parametrize("head_dim", [64, 128])

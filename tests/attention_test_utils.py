@@ -153,7 +153,9 @@ def _reference_varlen_decode(
     return torch.stack(outputs, dim=0)
 
 
-def _assert_close(name: str, got: torch.Tensor, ref: torch.Tensor, rtol: float, atol: float) -> None:
+def _assert_close(
+    name: str, got: torch.Tensor, ref: torch.Tensor, rtol: float, atol: float
+) -> None:
     try:
         torch.testing.assert_close(got.float(), ref.float(), rtol=rtol, atol=atol, msg=name)
     except AssertionError as exc:
@@ -442,8 +444,12 @@ def run_base_decode_case(
     v = torch.randn_like(k)
     q_in, k_in, v_in, quant_kwargs, rq, rk, rv = _prepare_quant(q, k, v, is_quant)
     out_dtype = quant_kwargs.get("query_scale", q).dtype
-    out_buffer = torch.empty(q.shape, device=device, dtype=out_dtype) if use_output_buffers else None
-    lse_buffer = torch.empty(2, 32, 1, device=device, dtype=torch.float32) if use_output_buffers else None
+    out_buffer = (
+        torch.empty(q.shape, device=device, dtype=out_dtype) if use_output_buffers else None
+    )
+    lse_buffer = (
+        torch.empty(2, 32, 1, device=device, dtype=torch.float32) if use_output_buffers else None
+    )
     softmax_scale = head_dim**-0.5
     out, lse = flash_attn_func(
         q_in,
