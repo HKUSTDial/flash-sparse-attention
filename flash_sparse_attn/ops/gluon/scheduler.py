@@ -27,6 +27,7 @@ from flash_sparse_attn.ops.gluon.softmax import (
     prob_skip,
     rescale_o,
     finalize,
+    reduce_pred,
 )
 
 
@@ -61,9 +62,9 @@ class AttnFwdGridIndex:
         Decode the forward program IDs into attention grid indices.
 
         :param seqlen_k: sequence length of the key
-        :type seqlen_k: gl.tensor
+        :type seqlen_k: tensor
         :param head_dim: attention head dimension
-        :type head_dim: gl.tensor
+        :type head_dim: tensor
         :param NUM_SPLITS: number of KV splits
         :type NUM_SPLITS: int
         :param QHEAD_PER_KVHEAD: ratio of query heads to key/value heads
@@ -201,9 +202,9 @@ class AttnBwdGridIndex:
         Decode the backward program IDs into attention grid indices.
 
         :param seqlen_q: sequence length of the query
-        :type seqlen_q: gl.tensor
+        :type seqlen_q: tensor
         :param head_dim: attention head dimension
-        :type head_dim: gl.tensor
+        :type head_dim: tensor
         :param NUM_SPLITS: number of QO splits
         :type NUM_SPLITS: int
         :param QHEAD_PER_KVHEAD: ratio of query heads to key/value heads
@@ -316,6 +317,7 @@ class AttnFwdConfig:
     head_kv_idx: gl.tensor
     split_idx: gl.tensor
     m_block: gl.tensor
+    softmax_scale: gl.tensor
     softmax_scale_log2: gl.tensor
     softmax_threshold: gl.tensor
     value_scale: gl.tensor
@@ -330,10 +332,24 @@ class AttnFwdConfig:
     window_size_right: gl.tensor
     window_size_near: gl.tensor
     head_dim: gl.tensor
-    copy_row_layout: gl.constexpr
-    copy_col_layout: gl.constexpr
-    mma_row_layout: gl.constexpr
-    mma_col_layout: gl.constexpr
+    copy_q_layout: gl.constexpr
+    copy_k_layout: gl.constexpr
+    copy_v_layout: gl.constexpr
+    copy_o_layout: gl.constexpr
+    copy_q_row_layout: gl.constexpr
+    copy_q_col_layout: gl.constexpr
+    copy_k_row_layout: gl.constexpr
+    copy_k_col_layout: gl.constexpr
+    copy_v_row_layout: gl.constexpr
+    copy_v_col_layout: gl.constexpr
+    copy_o_row_layout: gl.constexpr
+    copy_o_col_layout: gl.constexpr
+    mma_s_layout: gl.constexpr
+    mma_o_layout: gl.constexpr
+    mma_s_row_layout: gl.constexpr
+    mma_s_col_layout: gl.constexpr
+    mma_o_row_layout: gl.constexpr
+    mma_o_col_layout: gl.constexpr
     PACK_GQA: gl.constexpr
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr
     NUM_SPLITS: gl.constexpr
@@ -344,6 +360,10 @@ class AttnFwdConfig:
     IS_LOCAL: gl.constexpr
     IS_SPARSE: gl.constexpr
     IS_SPLIT_KV: gl.constexpr
+    HAS_CU_SEQLENS_Q: gl.constexpr
+    HAS_CU_SEQLENS_K: gl.constexpr
+    HAS_SEQUSED_Q: gl.constexpr
+    HAS_SEQUSED_K: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -353,6 +373,7 @@ class AttnFwdConfig:
         head_kv_idx,
         split_idx,
         m_block,
+        softmax_scale,
         softmax_scale_log2,
         softmax_threshold,
         value_scale,
@@ -367,10 +388,24 @@ class AttnFwdConfig:
         window_size_right,
         window_size_near,
         head_dim,
-        copy_row_layout,
-        copy_col_layout,
-        mma_row_layout,
-        mma_col_layout,
+        copy_q_layout,
+        copy_k_layout,
+        copy_v_layout,
+        copy_o_layout,
+        copy_q_row_layout,
+        copy_q_col_layout,
+        copy_k_row_layout,
+        copy_k_col_layout,
+        copy_v_row_layout,
+        copy_v_col_layout,
+        copy_o_row_layout,
+        copy_o_col_layout,
+        mma_s_layout,
+        mma_o_layout,
+        mma_s_row_layout,
+        mma_s_col_layout,
+        mma_o_row_layout,
+        mma_o_col_layout,
         PACK_GQA,
         QHEAD_PER_KVHEAD_PACKGQA,
         NUM_SPLITS,
@@ -381,12 +416,17 @@ class AttnFwdConfig:
         IS_LOCAL,
         IS_SPARSE,
         IS_SPLIT_KV,
+        HAS_CU_SEQLENS_Q,
+        HAS_CU_SEQLENS_K,
+        HAS_SEQUSED_Q,
+        HAS_SEQUSED_K,
     ):
         self.batch_idx = batch_idx
         self.head_idx = head_idx
         self.head_kv_idx = head_kv_idx
         self.split_idx = split_idx
         self.m_block = m_block
+        self.softmax_scale = softmax_scale
         self.softmax_scale_log2 = softmax_scale_log2
         self.softmax_threshold = softmax_threshold
         self.value_scale = value_scale
@@ -401,10 +441,24 @@ class AttnFwdConfig:
         self.window_size_right = window_size_right
         self.window_size_near = window_size_near
         self.head_dim = head_dim
-        self.copy_row_layout = gl.constexpr(copy_row_layout)
-        self.copy_col_layout = gl.constexpr(copy_col_layout)
-        self.mma_row_layout = gl.constexpr(mma_row_layout)
-        self.mma_col_layout = gl.constexpr(mma_col_layout)
+        self.copy_q_layout = gl.constexpr(copy_q_layout)
+        self.copy_k_layout = gl.constexpr(copy_k_layout)
+        self.copy_v_layout = gl.constexpr(copy_v_layout)
+        self.copy_o_layout = gl.constexpr(copy_o_layout)
+        self.copy_q_row_layout = gl.constexpr(copy_q_row_layout)
+        self.copy_q_col_layout = gl.constexpr(copy_q_col_layout)
+        self.copy_k_row_layout = gl.constexpr(copy_k_row_layout)
+        self.copy_k_col_layout = gl.constexpr(copy_k_col_layout)
+        self.copy_v_row_layout = gl.constexpr(copy_v_row_layout)
+        self.copy_v_col_layout = gl.constexpr(copy_v_col_layout)
+        self.copy_o_row_layout = gl.constexpr(copy_o_row_layout)
+        self.copy_o_col_layout = gl.constexpr(copy_o_col_layout)
+        self.mma_s_layout = gl.constexpr(mma_s_layout)
+        self.mma_o_layout = gl.constexpr(mma_o_layout)
+        self.mma_s_row_layout = gl.constexpr(mma_s_row_layout)
+        self.mma_s_col_layout = gl.constexpr(mma_s_col_layout)
+        self.mma_o_row_layout = gl.constexpr(mma_o_row_layout)
+        self.mma_o_col_layout = gl.constexpr(mma_o_col_layout)
         self.PACK_GQA = gl.constexpr(PACK_GQA)
         self.QHEAD_PER_KVHEAD_PACKGQA = gl.constexpr(QHEAD_PER_KVHEAD_PACKGQA)
         self.NUM_SPLITS = gl.constexpr(NUM_SPLITS)
@@ -415,6 +469,10 @@ class AttnFwdConfig:
         self.IS_LOCAL = gl.constexpr(IS_LOCAL)
         self.IS_SPARSE = gl.constexpr(IS_SPARSE)
         self.IS_SPLIT_KV = gl.constexpr(IS_SPLIT_KV)
+        self.HAS_CU_SEQLENS_Q = gl.constexpr(HAS_CU_SEQLENS_Q)
+        self.HAS_CU_SEQLENS_K = gl.constexpr(HAS_CU_SEQLENS_K)
+        self.HAS_SEQUSED_Q = gl.constexpr(HAS_SEQUSED_Q)
+        self.HAS_SEQUSED_K = gl.constexpr(HAS_SEQUSED_K)
 
     @staticmethod
     @gluon.jit
@@ -440,8 +498,12 @@ class AttnFwdConfig:
         seqused_k: gl.tensor = None,
         seqlen_q: gl.tensor = 0,
         seqlen_k: gl.tensor = 0,
-        copy_layout: gl.constexpr = None,
-        mma_layout: gl.constexpr = None,
+        copy_q_layout: gl.constexpr = None,
+        copy_k_layout: gl.constexpr = None,
+        copy_v_layout: gl.constexpr = None,
+        copy_o_layout: gl.constexpr = None,
+        mma_s_layout: gl.constexpr = None,
+        mma_o_layout: gl.constexpr = None,
         PACK_GQA: gl.constexpr = False,
         QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr = 1,
         NUM_SPLITS: gl.constexpr = 1,
@@ -503,10 +565,18 @@ class AttnFwdConfig:
         :type seqlen_q: tensor
         :param seqlen_k: static key sequence length
         :type seqlen_k: tensor
-        :param copy_layout: layout for copy operations
-        :type copy_layout: gl.constexpr
-        :param mma_layout: layout for MMA operations
-        :type mma_layout: gl.constexpr
+        :param copy_q_layout: layout for Q copy operations
+        :type copy_q_layout: layout
+        :param copy_k_layout: layout for K copy operations
+        :type copy_k_layout: layout
+        :param copy_v_layout: layout for V copy operations
+        :type copy_v_layout: layout
+        :param copy_o_layout: layout for O copy operations
+        :type copy_o_layout: layout
+        :param mma_s_layout: layout for S MMA operations
+        :type mma_s_layout: layout
+        :param mma_o_layout: layout for O MMA operations
+        :type mma_o_layout: layout
         :param PACK_GQA: boolean flag indicating if packed GQA is enabled
         :type PACK_GQA: bool
         :param QHEAD_PER_KVHEAD_PACKGQA: packed query heads per KV head
@@ -540,10 +610,42 @@ class AttnFwdConfig:
 
         :return: attention forward configuration for the current program
         """
-        copy_row_layout: gl.constexpr = gl.SliceLayout(1, copy_layout)
-        copy_col_layout: gl.constexpr = gl.SliceLayout(0, copy_layout)
-        mma_row_layout: gl.constexpr = gl.SliceLayout(1, mma_layout)
-        mma_col_layout: gl.constexpr = gl.SliceLayout(0, mma_layout)
+        copy_q_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_q_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_k_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_k_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_v_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_v_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_o_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_o_layout) if copy_o_layout is not None else None
+        )
+        copy_o_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_o_layout) if copy_o_layout is not None else None
+        )
+        mma_s_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_s_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_o_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_o_layout) if mma_o_layout is not None else None
+        )
+        mma_o_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_o_layout) if mma_o_layout is not None else None
+        )
 
         # Get seqlen info for this batch
         (
@@ -584,6 +686,7 @@ class AttnFwdConfig:
             gl.to_tensor(head_kv_idx),
             gl.to_tensor(split_idx),
             gl.to_tensor(m_block),
+            gl.to_tensor(softmax_scale),
             gl.to_tensor(softmax_scale_log2),
             gl.to_tensor(softmax_threshold),
             gl.to_tensor(v_scale),
@@ -598,10 +701,24 @@ class AttnFwdConfig:
             gl.to_tensor(window_size_right),
             gl.to_tensor(window_size_near),
             gl.to_tensor(head_dim),
-            copy_row_layout,
-            copy_col_layout,
-            mma_row_layout,
-            mma_col_layout,
+            copy_q_layout,
+            copy_k_layout,
+            copy_v_layout,
+            copy_o_layout,
+            copy_q_row_layout,
+            copy_q_col_layout,
+            copy_k_row_layout,
+            copy_k_col_layout,
+            copy_v_row_layout,
+            copy_v_col_layout,
+            copy_o_row_layout,
+            copy_o_col_layout,
+            mma_s_layout,
+            mma_o_layout,
+            mma_s_row_layout,
+            mma_s_col_layout,
+            mma_o_row_layout,
+            mma_o_col_layout,
             PACK_GQA,
             QHEAD_PER_KVHEAD_PACKGQA,
             NUM_SPLITS,
@@ -612,6 +729,10 @@ class AttnFwdConfig:
             IS_LOCAL,
             IS_SPARSE,
             IS_SPLIT_KV,
+            HAS_CU_SEQLENS_Q,
+            HAS_CU_SEQLENS_K,
+            HAS_SEQUSED_Q,
+            HAS_SEQUSED_K,
         )
 
     @gluon.jit
@@ -626,59 +747,107 @@ class AttnFwdConfig:
             m_block=self.m_block,
             seqlen_q=self.actual_seqlen_q,
             seqlen_k=self.actual_seqlen_k,
-            row_offsets=self.mma_row_m_offs(),
+            row_offsets=self.mma_s_row_m_offs(),
             IS_CAUSAL=self.IS_CAUSAL,
             QHEAD_PER_KVHEAD_PACKGQA=self.QHEAD_PER_KVHEAD_PACKGQA,
             IS_LOG2=True,
         )
 
     @gluon.jit
-    def copy_row_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.copy_row_layout)
+    def copy_q_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_q_row_layout)
 
     @gluon.jit
-    def copy_col_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.copy_col_layout)
+    def copy_q_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_q_col_layout)
 
     @gluon.jit
-    def copy_row_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.copy_row_layout)
+    def copy_q_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_q_row_layout)
 
     @gluon.jit
-    def copy_col_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.copy_col_layout)
+    def copy_q_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_q_col_layout)
 
     @gluon.jit
-    def copy_row_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.copy_row_layout)
+    def copy_k_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_k_row_layout)
 
     @gluon.jit
-    def copy_col_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.copy_col_layout)
+    def copy_k_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_k_col_layout)
 
     @gluon.jit
-    def mma_row_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.mma_row_layout)
+    def copy_k_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_k_row_layout)
 
     @gluon.jit
-    def mma_col_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.mma_col_layout)
+    def copy_k_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_k_col_layout)
 
     @gluon.jit
-    def mma_row_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.mma_row_layout)
+    def copy_v_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_v_row_layout)
 
     @gluon.jit
-    def mma_col_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.mma_col_layout)
+    def copy_v_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_v_col_layout)
 
     @gluon.jit
-    def mma_row_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.mma_row_layout)
+    def copy_v_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_v_row_layout)
 
     @gluon.jit
-    def mma_col_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.mma_col_layout)
+    def copy_v_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_v_col_layout)
+
+    @gluon.jit
+    def copy_o_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_o_row_layout)
+
+    @gluon.jit
+    def copy_o_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_o_col_layout)
+
+    @gluon.jit
+    def copy_o_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_o_row_layout)
+
+    @gluon.jit
+    def copy_o_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_o_col_layout)
+
+    @gluon.jit
+    def mma_s_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_s_row_layout)
+
+    @gluon.jit
+    def mma_s_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_s_col_layout)
+
+    @gluon.jit
+    def mma_s_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_s_row_layout)
+
+    @gluon.jit
+    def mma_s_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_s_col_layout)
+
+    @gluon.jit
+    def mma_o_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_o_row_layout)
+
+    @gluon.jit
+    def mma_o_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_o_col_layout)
+
+    @gluon.jit
+    def mma_o_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_o_row_layout)
+
+    @gluon.jit
+    def mma_o_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_o_col_layout)
 
 
 @aggregate
@@ -688,6 +857,7 @@ class AttnBwdConfig:
     head_kv_idx: gl.tensor
     split_idx: gl.tensor
     n_block: gl.tensor
+    softmax_scale: gl.tensor
     softmax_scale_log2: gl.tensor
     softmax_threshold: gl.tensor
     query_scale: gl.tensor
@@ -704,10 +874,39 @@ class AttnBwdConfig:
     window_size_right: gl.tensor
     window_size_near: gl.tensor
     head_dim: gl.tensor
-    copy_row_layout: gl.constexpr
-    copy_col_layout: gl.constexpr
-    mma_row_layout: gl.constexpr
-    mma_col_layout: gl.constexpr
+    copy_q_layout: gl.constexpr
+    copy_k_layout: gl.constexpr
+    copy_v_layout: gl.constexpr
+    copy_do_layout: gl.constexpr
+    copy_dk_layout: gl.constexpr
+    copy_dv_layout: gl.constexpr
+    copy_q_row_layout: gl.constexpr
+    copy_q_col_layout: gl.constexpr
+    copy_k_row_layout: gl.constexpr
+    copy_k_col_layout: gl.constexpr
+    copy_v_row_layout: gl.constexpr
+    copy_v_col_layout: gl.constexpr
+    copy_do_row_layout: gl.constexpr
+    copy_do_col_layout: gl.constexpr
+    copy_dk_row_layout: gl.constexpr
+    copy_dk_col_layout: gl.constexpr
+    copy_dv_row_layout: gl.constexpr
+    copy_dv_col_layout: gl.constexpr
+    mma_s_layout: gl.constexpr
+    mma_dp_layout: gl.constexpr
+    mma_dq_layout: gl.constexpr
+    mma_dk_layout: gl.constexpr
+    mma_dv_layout: gl.constexpr
+    mma_s_row_layout: gl.constexpr
+    mma_s_col_layout: gl.constexpr
+    mma_dp_row_layout: gl.constexpr
+    mma_dp_col_layout: gl.constexpr
+    mma_dq_row_layout: gl.constexpr
+    mma_dq_col_layout: gl.constexpr
+    mma_dk_row_layout: gl.constexpr
+    mma_dk_col_layout: gl.constexpr
+    mma_dv_row_layout: gl.constexpr
+    mma_dv_col_layout: gl.constexpr
     QHEAD_PER_KVHEAD: gl.constexpr
     NUM_SPLITS: gl.constexpr
     TILE_M: gl.constexpr
@@ -717,6 +916,10 @@ class AttnBwdConfig:
     IS_LOCAL: gl.constexpr
     IS_SPARSE: gl.constexpr
     IS_SPLIT_QO: gl.constexpr
+    HAS_CU_SEQLENS_Q: gl.constexpr
+    HAS_CU_SEQLENS_K: gl.constexpr
+    HAS_SEQUSED_Q: gl.constexpr
+    HAS_SEQUSED_K: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -726,6 +929,7 @@ class AttnBwdConfig:
         head_kv_idx,
         split_idx,
         n_block,
+        softmax_scale,
         softmax_scale_log2,
         softmax_threshold,
         query_scale,
@@ -742,10 +946,39 @@ class AttnBwdConfig:
         window_size_right,
         window_size_near,
         head_dim,
-        copy_row_layout,
-        copy_col_layout,
-        mma_row_layout,
-        mma_col_layout,
+        copy_q_layout,
+        copy_k_layout,
+        copy_v_layout,
+        copy_do_layout,
+        copy_dk_layout,
+        copy_dv_layout,
+        copy_q_row_layout,
+        copy_q_col_layout,
+        copy_k_row_layout,
+        copy_k_col_layout,
+        copy_v_row_layout,
+        copy_v_col_layout,
+        copy_do_row_layout,
+        copy_do_col_layout,
+        copy_dk_row_layout,
+        copy_dk_col_layout,
+        copy_dv_row_layout,
+        copy_dv_col_layout,
+        mma_s_layout,
+        mma_dp_layout,
+        mma_dq_layout,
+        mma_dk_layout,
+        mma_dv_layout,
+        mma_s_row_layout,
+        mma_s_col_layout,
+        mma_dp_row_layout,
+        mma_dp_col_layout,
+        mma_dq_row_layout,
+        mma_dq_col_layout,
+        mma_dk_row_layout,
+        mma_dk_col_layout,
+        mma_dv_row_layout,
+        mma_dv_col_layout,
         QHEAD_PER_KVHEAD,
         NUM_SPLITS,
         TILE_M,
@@ -755,12 +988,17 @@ class AttnBwdConfig:
         IS_LOCAL,
         IS_SPARSE,
         IS_SPLIT_QO,
+        HAS_CU_SEQLENS_Q,
+        HAS_CU_SEQLENS_K,
+        HAS_SEQUSED_Q,
+        HAS_SEQUSED_K,
     ):
         self.batch_idx = batch_idx
         self.head_idx = head_idx
         self.head_kv_idx = head_kv_idx
         self.split_idx = split_idx
         self.n_block = n_block
+        self.softmax_scale = softmax_scale
         self.softmax_scale_log2 = softmax_scale_log2
         self.softmax_threshold = softmax_threshold
         self.query_scale = query_scale
@@ -777,10 +1015,39 @@ class AttnBwdConfig:
         self.window_size_right = window_size_right
         self.window_size_near = window_size_near
         self.head_dim = head_dim
-        self.copy_row_layout = gl.constexpr(copy_row_layout)
-        self.copy_col_layout = gl.constexpr(copy_col_layout)
-        self.mma_row_layout = gl.constexpr(mma_row_layout)
-        self.mma_col_layout = gl.constexpr(mma_col_layout)
+        self.copy_q_layout = gl.constexpr(copy_q_layout)
+        self.copy_k_layout = gl.constexpr(copy_k_layout)
+        self.copy_v_layout = gl.constexpr(copy_v_layout)
+        self.copy_dk_layout = gl.constexpr(copy_dk_layout)
+        self.copy_dv_layout = gl.constexpr(copy_dv_layout)
+        self.copy_do_layout = gl.constexpr(copy_do_layout)
+        self.copy_q_row_layout = gl.constexpr(copy_q_row_layout)
+        self.copy_q_col_layout = gl.constexpr(copy_q_col_layout)
+        self.copy_k_row_layout = gl.constexpr(copy_k_row_layout)
+        self.copy_k_col_layout = gl.constexpr(copy_k_col_layout)
+        self.copy_v_row_layout = gl.constexpr(copy_v_row_layout)
+        self.copy_v_col_layout = gl.constexpr(copy_v_col_layout)
+        self.copy_do_row_layout = gl.constexpr(copy_do_row_layout)
+        self.copy_do_col_layout = gl.constexpr(copy_do_col_layout)
+        self.copy_dk_row_layout = gl.constexpr(copy_dk_row_layout)
+        self.copy_dk_col_layout = gl.constexpr(copy_dk_col_layout)
+        self.copy_dv_row_layout = gl.constexpr(copy_dv_row_layout)
+        self.copy_dv_col_layout = gl.constexpr(copy_dv_col_layout)
+        self.mma_s_layout = gl.constexpr(mma_s_layout)
+        self.mma_dp_layout = gl.constexpr(mma_dp_layout)
+        self.mma_dq_layout = gl.constexpr(mma_dq_layout)
+        self.mma_dk_layout = gl.constexpr(mma_dk_layout)
+        self.mma_dv_layout = gl.constexpr(mma_dv_layout)
+        self.mma_s_row_layout = gl.constexpr(mma_s_row_layout)
+        self.mma_s_col_layout = gl.constexpr(mma_s_col_layout)
+        self.mma_dp_row_layout = gl.constexpr(mma_dp_row_layout)
+        self.mma_dp_col_layout = gl.constexpr(mma_dp_col_layout)
+        self.mma_dq_row_layout = gl.constexpr(mma_dq_row_layout)
+        self.mma_dq_col_layout = gl.constexpr(mma_dq_col_layout)
+        self.mma_dk_row_layout = gl.constexpr(mma_dk_row_layout)
+        self.mma_dk_col_layout = gl.constexpr(mma_dk_col_layout)
+        self.mma_dv_row_layout = gl.constexpr(mma_dv_row_layout)
+        self.mma_dv_col_layout = gl.constexpr(mma_dv_col_layout)
         self.QHEAD_PER_KVHEAD = gl.constexpr(QHEAD_PER_KVHEAD)
         self.NUM_SPLITS = gl.constexpr(NUM_SPLITS)
         self.TILE_M = gl.constexpr(TILE_M)
@@ -790,6 +1057,10 @@ class AttnBwdConfig:
         self.IS_LOCAL = gl.constexpr(IS_LOCAL)
         self.IS_SPARSE = gl.constexpr(IS_SPARSE)
         self.IS_SPLIT_QO = gl.constexpr(IS_SPLIT_QO)
+        self.HAS_CU_SEQLENS_Q = gl.constexpr(HAS_CU_SEQLENS_Q)
+        self.HAS_CU_SEQLENS_K = gl.constexpr(HAS_CU_SEQLENS_K)
+        self.HAS_SEQUSED_Q = gl.constexpr(HAS_SEQUSED_Q)
+        self.HAS_SEQUSED_K = gl.constexpr(HAS_SEQUSED_K)
 
     @staticmethod
     @gluon.jit
@@ -815,8 +1086,17 @@ class AttnBwdConfig:
         seqused_k: gl.tensor = None,
         seqlen_q: gl.tensor = 0,
         seqlen_k: gl.tensor = 0,
-        copy_layout: gl.constexpr = None,
-        mma_layout: gl.constexpr = None,
+        copy_q_layout: gl.constexpr = None,
+        copy_k_layout: gl.constexpr = None,
+        copy_v_layout: gl.constexpr = None,
+        copy_do_layout: gl.constexpr = None,
+        copy_dk_layout: gl.constexpr = None,
+        copy_dv_layout: gl.constexpr = None,
+        mma_s_layout: gl.constexpr = None,
+        mma_dp_layout: gl.constexpr = None,
+        mma_dq_layout: gl.constexpr = None,
+        mma_dk_layout: gl.constexpr = None,
+        mma_dv_layout: gl.constexpr = None,
         QHEAD_PER_KVHEAD: gl.constexpr = 1,
         NUM_SPLITS: gl.constexpr = 1,
         TILE_M: gl.constexpr = 64,
@@ -877,10 +1157,28 @@ class AttnBwdConfig:
         :type seqlen_q: tensor
         :param seqlen_k: static key sequence length
         :type seqlen_k: tensor
-        :param copy_layout: layout for copy operations
-        :type copy_layout: gl.constexpr
-        :param mma_layout: layout for MMA operations
-        :type mma_layout: gl.constexpr
+        :param copy_q_layout: layout for Q copy operations
+        :type copy_q_layout: layout
+        :param copy_k_layout: layout for K copy operations
+        :type copy_k_layout: layout
+        :param copy_v_layout: layout for V copy operations
+        :type copy_v_layout: layout
+        :param copy_do_layout: layout for dO copy operations
+        :type copy_do_layout: layout
+        :param copy_dk_layout: layout for dK copy operations
+        :type copy_dk_layout: layout
+        :param copy_dv_layout: layout for dV copy operations
+        :type copy_dv_layout: layout
+        :param mma_s_layout: layout for S MMA operations
+        :type mma_s_layout: layout
+        :param mma_dp_layout: layout for dP MMA operations
+        :type mma_dp_layout: layout
+        :param mma_dq_layout: layout for dQ MMA operations
+        :type mma_dq_layout: layout
+        :param mma_dk_layout: layout for dK MMA operations
+        :type mma_dk_layout: layout
+        :param mma_dv_layout: layout for dV MMA operations
+        :type mma_dv_layout: layout
         :param QHEAD_PER_KVHEAD: ratio of query heads to key/value heads
         :type QHEAD_PER_KVHEAD: int
         :param NUM_SPLITS: number of QO splits
@@ -912,10 +1210,72 @@ class AttnBwdConfig:
 
         :return: attention backward configuration for the current program
         """
-        copy_row_layout: gl.constexpr = gl.SliceLayout(1, copy_layout)
-        copy_col_layout: gl.constexpr = gl.SliceLayout(0, copy_layout)
-        mma_row_layout: gl.constexpr = gl.SliceLayout(1, mma_layout)
-        mma_col_layout: gl.constexpr = gl.SliceLayout(0, mma_layout)
+        copy_q_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_q_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_q_layout) if copy_q_layout is not None else None
+        )
+        copy_k_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_k_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_k_layout) if copy_k_layout is not None else None
+        )
+        copy_v_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_v_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_v_layout) if copy_v_layout is not None else None
+        )
+        copy_do_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_do_layout) if copy_do_layout is not None else None
+        )
+        copy_do_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_do_layout) if copy_do_layout is not None else None
+        )
+        copy_dk_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_dk_layout) if copy_dk_layout is not None else None
+        )
+        copy_dk_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_dk_layout) if copy_dk_layout is not None else None
+        )
+        copy_dv_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, copy_dv_layout) if copy_dv_layout is not None else None
+        )
+        copy_dv_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, copy_dv_layout) if copy_dv_layout is not None else None
+        )
+        mma_s_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_s_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_s_layout) if mma_s_layout is not None else None
+        )
+        mma_dp_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dp_layout) if mma_dp_layout is not None else None
+        )
+        mma_dp_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dp_layout) if mma_dp_layout is not None else None
+        )
+        mma_dq_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dq_layout) if mma_dq_layout is not None else None
+        )
+        mma_dq_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dq_layout) if mma_dq_layout is not None else None
+        )
+        mma_dk_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dk_layout) if mma_dk_layout is not None else None
+        )
+        mma_dk_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dk_layout) if mma_dk_layout is not None else None
+        )
+        mma_dv_row_layout: gl.constexpr = (
+            gl.SliceLayout(1, mma_dv_layout) if mma_dv_layout is not None else None
+        )
+        mma_dv_col_layout: gl.constexpr = (
+            gl.SliceLayout(0, mma_dv_layout) if mma_dv_layout is not None else None
+        )
 
         # Get seqlen info for this batch
         (
@@ -956,6 +1316,7 @@ class AttnBwdConfig:
             gl.to_tensor(head_kv_idx),
             gl.to_tensor(split_idx),
             gl.to_tensor(n_block),
+            gl.to_tensor(softmax_scale),
             gl.to_tensor(softmax_scale_log2),
             gl.to_tensor(softmax_threshold),
             gl.to_tensor(q_scale),
@@ -972,10 +1333,39 @@ class AttnBwdConfig:
             gl.to_tensor(window_size_right),
             gl.to_tensor(window_size_near),
             gl.to_tensor(head_dim),
-            copy_row_layout,
-            copy_col_layout,
-            mma_row_layout,
-            mma_col_layout,
+            copy_q_layout,
+            copy_k_layout,
+            copy_v_layout,
+            copy_do_layout,
+            copy_dk_layout,
+            copy_dv_layout,
+            copy_q_row_layout,
+            copy_q_col_layout,
+            copy_k_row_layout,
+            copy_k_col_layout,
+            copy_v_row_layout,
+            copy_v_col_layout,
+            copy_do_row_layout,
+            copy_do_col_layout,
+            copy_dk_row_layout,
+            copy_dk_col_layout,
+            copy_dv_row_layout,
+            copy_dv_col_layout,
+            mma_s_layout,
+            mma_dp_layout,
+            mma_dq_layout,
+            mma_dk_layout,
+            mma_dv_layout,
+            mma_s_row_layout,
+            mma_s_col_layout,
+            mma_dp_row_layout,
+            mma_dp_col_layout,
+            mma_dq_row_layout,
+            mma_dq_col_layout,
+            mma_dk_row_layout,
+            mma_dk_col_layout,
+            mma_dv_row_layout,
+            mma_dv_col_layout,
             QHEAD_PER_KVHEAD,
             NUM_SPLITS,
             TILE_M,
@@ -985,6 +1375,10 @@ class AttnBwdConfig:
             IS_LOCAL,
             IS_SPARSE,
             IS_SPLIT_QO,
+            HAS_CU_SEQLENS_Q,
+            HAS_CU_SEQLENS_K,
+            HAS_SEQUSED_Q,
+            HAS_SEQUSED_K,
         )
 
     @gluon.jit
@@ -1002,59 +1396,171 @@ class AttnBwdConfig:
             m_block=m_block,
             seqlen_q=self.actual_seqlen_q,
             seqlen_k=self.actual_seqlen_k,
-            row_offsets=self.mma_col_m_offs(),
+            row_offsets=self.mma_s_col_m_offs(),
             IS_CAUSAL=self.IS_CAUSAL,
             QHEAD_PER_KVHEAD_PACKGQA=1,
             IS_LOG2=True,
         )
 
     @gluon.jit
-    def copy_row_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.copy_row_layout)
+    def copy_q_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_q_row_layout)
 
     @gluon.jit
-    def copy_col_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.copy_col_layout)
+    def copy_q_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_q_col_layout)
 
     @gluon.jit
-    def copy_row_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.copy_row_layout)
+    def copy_q_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_q_row_layout)
 
     @gluon.jit
-    def copy_col_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.copy_col_layout)
+    def copy_q_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_q_col_layout)
 
     @gluon.jit
-    def copy_row_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.copy_row_layout)
+    def copy_k_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_k_row_layout)
 
     @gluon.jit
-    def copy_col_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.copy_col_layout)
+    def copy_k_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_k_col_layout)
 
     @gluon.jit
-    def mma_row_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.mma_row_layout)
+    def copy_k_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_k_row_layout)
 
     @gluon.jit
-    def mma_col_m_offs(self):
-        return gl.arange(0, self.TILE_M, self.mma_col_layout)
+    def copy_k_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_k_col_layout)
 
     @gluon.jit
-    def mma_row_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.mma_row_layout)
+    def copy_v_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_v_row_layout)
 
     @gluon.jit
-    def mma_col_n_offs(self):
-        return gl.arange(0, self.TILE_N, self.mma_col_layout)
+    def copy_v_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_v_col_layout)
 
     @gluon.jit
-    def mma_row_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.mma_row_layout)
+    def copy_v_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_v_row_layout)
 
     @gluon.jit
-    def mma_col_k_offs(self):
-        return gl.arange(0, self.TILE_K, self.mma_col_layout)
+    def copy_v_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_v_col_layout)
+
+    @gluon.jit
+    def copy_do_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_do_row_layout)
+
+    @gluon.jit
+    def copy_do_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.copy_do_col_layout)
+
+    @gluon.jit
+    def copy_do_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_do_row_layout)
+
+    @gluon.jit
+    def copy_do_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_do_col_layout)
+
+    @gluon.jit
+    def copy_dk_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dk_row_layout)
+
+    @gluon.jit
+    def copy_dk_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dk_col_layout)
+
+    @gluon.jit
+    def copy_dk_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dk_row_layout)
+
+    @gluon.jit
+    def copy_dk_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dk_col_layout)
+
+    @gluon.jit
+    def copy_dv_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dv_row_layout)
+
+    @gluon.jit
+    def copy_dv_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.copy_dv_col_layout)
+
+    @gluon.jit
+    def copy_dv_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dv_row_layout)
+
+    @gluon.jit
+    def copy_dv_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.copy_dv_col_layout)
+
+    @gluon.jit
+    def mma_s_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_s_row_layout)
+
+    @gluon.jit
+    def mma_s_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_s_col_layout)
+
+    @gluon.jit
+    def mma_s_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_s_row_layout)
+
+    @gluon.jit
+    def mma_s_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_s_col_layout)
+
+    @gluon.jit
+    def mma_dq_row_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_dq_row_layout)
+
+    @gluon.jit
+    def mma_dq_col_m_offs(self):
+        return gl.arange(0, self.TILE_M, self.mma_dq_col_layout)
+
+    @gluon.jit
+    def mma_dq_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_dq_row_layout)
+
+    @gluon.jit
+    def mma_dq_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_dq_col_layout)
+
+    @gluon.jit
+    def mma_dk_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_dk_row_layout)
+
+    @gluon.jit
+    def mma_dk_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_dk_col_layout)
+
+    @gluon.jit
+    def mma_dk_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_dk_row_layout)
+
+    @gluon.jit
+    def mma_dk_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_dk_col_layout)
+
+    @gluon.jit
+    def mma_dv_row_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_dv_row_layout)
+
+    @gluon.jit
+    def mma_dv_col_n_offs(self):
+        return gl.arange(0, self.TILE_N, self.mma_dv_col_layout)
+
+    @gluon.jit
+    def mma_dv_row_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_dv_row_layout)
+
+    @gluon.jit
+    def mma_dv_col_k_offs(self):
+        return gl.arange(0, self.TILE_K, self.mma_dv_col_layout)
 
 
 @aggregate
@@ -1091,19 +1597,6 @@ class AttnFwdBlockScheduler:
         self.n_block_window_max_no_mask = n_block_window_max_no_mask
         self.n_block_sink_min = n_block_sink_min
         self.n_block_sink_max = n_block_sink_max
-
-    @gluon.jit
-    def is_empty(self) -> gl.tensor:
-        """
-        Check whether all forward key-block ranges are empty.
-
-        :return: boolean tensor indicating whether there are no N blocks to process
-        """
-        return (
-            (self.n_block_max <= self.n_block_min)
-            & (self.n_block_window_max <= self.n_block_window_min)
-            & (self.n_block_sink_max <= self.n_block_sink_min)
-        )
 
     @staticmethod
     @gluon.jit
@@ -1204,6 +1697,19 @@ class AttnFwdBlockScheduler:
             n_block_sink_max,
         )
 
+    @gluon.jit
+    def is_empty(self) -> gl.tensor:
+        """
+        Check whether all forward key-block ranges are empty.
+
+        :return: boolean tensor indicating whether there are no N blocks to process
+        """
+        return (
+            (self.n_block_max <= self.n_block_min)
+            & (self.n_block_window_max <= self.n_block_window_min)
+            & (self.n_block_sink_max <= self.n_block_sink_min)
+        )
+
 
 @aggregate
 class AttnBwdBlockScheduler:
@@ -1239,19 +1745,6 @@ class AttnBwdBlockScheduler:
         self.m_block_window_max_no_mask = m_block_window_max_no_mask
         self.m_block_sink_min = m_block_sink_min
         self.m_block_sink_max = m_block_sink_max
-
-    @gluon.jit
-    def is_empty(self) -> gl.tensor:
-        """
-        Check whether all backward query-block ranges are empty.
-
-        :return: boolean tensor indicating whether there are no M blocks to process
-        """
-        return (
-            (self.m_block_max <= self.m_block_min)
-            & (self.m_block_window_max <= self.m_block_window_min)
-            & (self.m_block_sink_max <= self.m_block_sink_min)
-        )
 
     @staticmethod
     @gluon.jit
@@ -1348,14 +1841,27 @@ class AttnBwdBlockScheduler:
             m_block_sink_max,
         )
 
+    @gluon.jit
+    def is_empty(self) -> gl.tensor:
+        """
+        Check whether all backward query-block ranges are empty.
+
+        :return: boolean tensor indicating whether there are no M blocks to process
+        """
+        return (
+            (self.m_block_max <= self.m_block_min)
+            & (self.m_block_window_max <= self.m_block_window_min)
+            & (self.m_block_sink_max <= self.m_block_sink_min)
+        )
+
 
 @aggregate
 class AttnFwdPointerScheduler:
-    q_base: gl.tensor | gl.constexpr
-    k_base: gl.tensor | gl.constexpr
-    v_base: gl.tensor | gl.constexpr
-    out_base: gl.tensor | gl.constexpr
-    lse_base: gl.tensor | gl.constexpr
+    q_base_ptr: gl.tensor | gl.constexpr
+    k_base_ptr: gl.tensor | gl.constexpr
+    v_base_ptr: gl.tensor | gl.constexpr
+    out_base_ptr: gl.tensor | gl.constexpr
+    lse_base_ptr: gl.tensor | gl.constexpr
     stride_qh: gl.tensor
     stride_qm: gl.tensor
     stride_kb: gl.tensor
@@ -1369,11 +1875,11 @@ class AttnFwdPointerScheduler:
     @gluon.constexpr_function
     def __init__(
         self,
-        q_base,
-        k_base,
-        v_base,
-        out_base,
-        lse_base,
+        q_base_ptr,
+        k_base_ptr,
+        v_base_ptr,
+        out_base_ptr,
+        lse_base_ptr,
         stride_qh,
         stride_qm,
         stride_kb,
@@ -1384,11 +1890,11 @@ class AttnFwdPointerScheduler:
         stride_om,
         stride_lh,
     ):
-        self.q_base = q_base if q_base is not None else gl.constexpr(None)
-        self.k_base = k_base if k_base is not None else gl.constexpr(None)
-        self.v_base = v_base if v_base is not None else gl.constexpr(None)
-        self.out_base = out_base if out_base is not None else gl.constexpr(None)
-        self.lse_base = lse_base if lse_base is not None else gl.constexpr(None)
+        self.q_base_ptr = q_base_ptr if q_base_ptr is not None else gl.constexpr(None)
+        self.k_base_ptr = k_base_ptr if k_base_ptr is not None else gl.constexpr(None)
+        self.v_base_ptr = v_base_ptr if v_base_ptr is not None else gl.constexpr(None)
+        self.out_base_ptr = out_base_ptr if out_base_ptr is not None else gl.constexpr(None)
+        self.lse_base_ptr = lse_base_ptr if lse_base_ptr is not None else gl.constexpr(None)
         self.stride_qh = stride_qh
         self.stride_qm = stride_qm
         self.stride_kb = stride_kb
@@ -1424,65 +1930,59 @@ class AttnFwdPointerScheduler:
         stride_lb: gl.tensor = 0,
         stride_lh: gl.tensor = 0,
         stride_ls: gl.tensor = 0,
-        HAS_CU_SEQLENS_Q: gl.constexpr = False,
-        HAS_CU_SEQLENS_K: gl.constexpr = False,
     ) -> "AttnFwdPointerScheduler":
         """
         Build forward base pointers.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
-        :param Q: query tensor base pointer
+        :param Q: Q tensor base pointer
         :type Q: tensor
-        :param K: key tensor base pointer
+        :param K: K tensor base pointer
         :type K: tensor
-        :param V: value tensor base pointer
+        :param V: V tensor base pointer
         :type V: tensor
-        :param Out: output tensor base pointer
+        :param Out: O tensor base pointer
         :type Out: tensor
-        :param Lse: logsumexp tensor base pointer
+        :param Lse: LSE tensor base pointer
         :type Lse: tensor
-        :param stride_qb: query batch stride
+        :param stride_qb: Q batch stride
         :type stride_qb: tensor
-        :param stride_qh: query head stride
+        :param stride_qh: Q head stride
         :type stride_qh: tensor
-        :param stride_qm: query sequence stride
+        :param stride_qm: Q sequence stride
         :type stride_qm: tensor
-        :param stride_kb: key batch stride
+        :param stride_kb: K batch stride
         :type stride_kb: tensor
-        :param stride_kh: key head stride
+        :param stride_kh: K head stride
         :type stride_kh: tensor
-        :param stride_kn: key sequence stride
+        :param stride_kn: K sequence stride
         :type stride_kn: tensor
-        :param stride_vb: value batch stride
+        :param stride_vb: V batch stride
         :type stride_vb: tensor
-        :param stride_vh: value head stride
+        :param stride_vh: V head stride
         :type stride_vh: tensor
-        :param stride_vn: value sequence stride
+        :param stride_vn: V sequence stride
         :type stride_vn: tensor
-        :param stride_ob: output batch stride
+        :param stride_ob: O batch stride
         :type stride_ob: tensor
-        :param stride_oh: output head stride
+        :param stride_oh: O head stride
         :type stride_oh: tensor
-        :param stride_om: output sequence stride
+        :param stride_om: O sequence stride
         :type stride_om: tensor
-        :param stride_os: output split stride
+        :param stride_os: O split stride
         :type stride_os: tensor
-        :param stride_lb: logsumexp batch stride
+        :param stride_lb: LSE batch stride
         :type stride_lb: tensor
-        :param stride_lh: logsumexp head stride
+        :param stride_lh: LSE head stride
         :type stride_lh: tensor
-        :param stride_ls: logsumexp split stride
+        :param stride_ls: LSE split stride
         :type stride_ls: tensor
-        :param HAS_CU_SEQLENS_Q: boolean flag indicating if packed query sequences are used
-        :type HAS_CU_SEQLENS_Q: bool
-        :param HAS_CU_SEQLENS_K: boolean flag indicating if packed key sequences are used
-        :type HAS_CU_SEQLENS_K: bool
 
         :return: forward pointer scheduler for the selected batch, head, and split
         """
         # Initialize base pointers
-        q_base = (
+        q_base_ptr = (
             offset_batch_Q(
                 base_ptr=Q + config.head_idx * stride_qh if not config.PACK_GQA else Q,
                 batch_idx=config.batch_idx,
@@ -1490,13 +1990,13 @@ class AttnFwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_qb,
                 stride_seq=stride_qm,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=False,
             )
             if Q is not None
             else None
         )
-        k_base = (
+        k_base_ptr = (
             offset_batch_K(
                 base_ptr=K + config.head_kv_idx * stride_kh,
                 batch_idx=config.batch_idx,
@@ -1504,13 +2004,13 @@ class AttnFwdPointerScheduler:
                 padded_offset=config.padded_offset_k,
                 stride_batch=stride_kb,
                 stride_seq=stride_kn,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_K,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
                 USE_PADDED=False,
             )
             if K is not None
             else None
         )
-        v_base = (
+        v_base_ptr = (
             offset_batch_K(
                 base_ptr=V + config.head_kv_idx * stride_vh,
                 batch_idx=config.batch_idx,
@@ -1518,13 +2018,13 @@ class AttnFwdPointerScheduler:
                 padded_offset=config.padded_offset_k,
                 stride_batch=stride_vb,
                 stride_seq=stride_vn,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_K,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
                 USE_PADDED=False,
             )
             if V is not None
             else None
         )
-        out_base = (
+        out_base_ptr = (
             offset_batch_Q(
                 base_ptr=(Out + config.head_idx * stride_oh if not config.PACK_GQA else Out),
                 batch_idx=config.batch_idx,
@@ -1532,13 +2032,13 @@ class AttnFwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_ob,
                 stride_seq=stride_om,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=False,
             )
             if Out is not None
             else None
         )
-        lse_base = (
+        lse_base_ptr = (
             offset_batch_Q(
                 base_ptr=(Lse + config.head_idx * stride_lh if not config.PACK_GQA else Lse),
                 batch_idx=config.batch_idx,
@@ -1546,7 +2046,7 @@ class AttnFwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_lb,
                 stride_seq=1,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=False,
             )
             if Lse is not None
@@ -1556,16 +2056,16 @@ class AttnFwdPointerScheduler:
         # For split KV, offset output and LSE base pointers by split_idx
         if config.IS_SPLIT_KV:
             if Out is not None:
-                out_base += config.split_idx * stride_os
+                out_base_ptr += config.split_idx * stride_os
             if Lse is not None:
-                lse_base += config.split_idx * stride_ls
+                lse_base_ptr += config.split_idx * stride_ls
 
         return AttnFwdPointerScheduler(
-            q_base,
-            k_base,
-            v_base,
-            out_base,
-            lse_base,
+            q_base_ptr,
+            k_base_ptr,
+            v_base_ptr,
+            out_base_ptr,
+            lse_base_ptr,
             gl.to_tensor(stride_qh),
             gl.to_tensor(stride_qm),
             gl.to_tensor(stride_kb),
@@ -1581,41 +2081,39 @@ class AttnFwdPointerScheduler:
     def make_q_ptrs(
         self,
         config: AttnFwdConfig,
-        offs_m: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct query pointers for the current M block.
+        Construct Q pointers for the current M block.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the M dimension
+        :type SWAP_AB: bool
 
-        :return: query pointers of shape [TILE_M, TILE_K]
+        :return: Q pointers of shape [TILE_M, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_M]
         """
         if config.PACK_GQA:
             return make_pack_gqa_ptrs(
-                base_ptr=self.q_base,
+                base_ptr=self.q_base_ptr,
                 m_block=config.m_block,
                 head_idx=config.head_idx,
                 stride_head=self.stride_qh,
                 stride_seq=self.stride_qm,
-                offs_m=offs_m,
-                offs_k=offs_k,
+                offs_m=config.copy_q_row_m_offs(),
+                offs_k=config.copy_q_col_k_offs(),
                 TILE_K=config.TILE_K,
                 QHEAD_PER_KVHEAD_PACKGQA=config.QHEAD_PER_KVHEAD_PACKGQA,
+                SWAP_AB=SWAP_AB,
             )
         return make_ptrs(
-            base_ptr=self.q_base,
+            base_ptr=self.q_base_ptr,
             mn_block=config.m_block,
             stride_seq=self.stride_qm,
-            offs_mn=offs_m,
-            offs_k=offs_k,
+            offs_mn=config.copy_q_row_m_offs(),
+            offs_k=config.copy_q_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
@@ -1623,31 +2121,28 @@ class AttnFwdPointerScheduler:
         self,
         config: AttnFwdConfig,
         n_block: gl.tensor,
-        offs_n: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct key pointers for an N block.
+        Construct K pointers for an N block.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
         :param n_block: block index along the N dimension
         :type n_block: tensor
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the N dimension
+        :type SWAP_AB: bool
 
-        :return: key pointers of shape [TILE_N, TILE_K]
+        :return: K pointers of shape [TILE_N, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_N]
         """
         return make_ptrs(
-            base_ptr=self.k_base,
+            base_ptr=self.k_base_ptr,
             mn_block=n_block,
             stride_seq=self.stride_kn,
-            offs_mn=offs_n,
-            offs_k=offs_k,
+            offs_mn=config.copy_k_row_n_offs(),
+            offs_k=config.copy_k_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
@@ -1655,174 +2150,227 @@ class AttnFwdPointerScheduler:
         self,
         config: AttnFwdConfig,
         n_block: gl.tensor,
-        offs_n: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct value pointers for an N block.
+        Construct V pointers for an N block.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
         :param n_block: block index along the N dimension
         :type n_block: tensor
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the N dimension
+        :type SWAP_AB: bool
 
-        :return: value pointers of shape [TILE_N, TILE_K]
+        :return: V pointers of shape [TILE_N, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_N]
         """
         return make_ptrs(
-            base_ptr=self.v_base,
+            base_ptr=self.v_base_ptr,
             mn_block=n_block,
             stride_seq=self.stride_vn,
-            offs_mn=offs_n,
-            offs_k=offs_k,
+            offs_mn=config.copy_v_row_n_offs(),
+            offs_k=config.copy_v_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
     def make_out_ptrs(
         self,
         config: AttnFwdConfig,
-        offs_m: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct output pointers for the current M block.
+        Construct O pointers for the current M block.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the M dimension
+        :type SWAP_AB: bool
 
-        :return: output pointers of shape [TILE_M, TILE_K]
+        :return: O pointers of shape [TILE_M, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_M]
         """
         if config.PACK_GQA:
             return make_pack_gqa_ptrs(
-                base_ptr=self.out_base,
+                base_ptr=self.out_base_ptr,
                 m_block=config.m_block,
                 head_idx=config.head_idx,
                 stride_head=self.stride_oh,
                 stride_seq=self.stride_om,
-                offs_m=offs_m,
-                offs_k=offs_k,
+                offs_m=config.copy_q_row_m_offs()
+                if not config.IS_SPLIT_KV
+                else config.mma_o_row_m_offs(),
+                offs_k=config.copy_q_col_k_offs()
+                if not config.IS_SPLIT_KV
+                else config.mma_o_col_k_offs(),
                 TILE_K=config.TILE_K,
                 QHEAD_PER_KVHEAD_PACKGQA=config.QHEAD_PER_KVHEAD_PACKGQA,
+                SWAP_AB=SWAP_AB,
             )
         return make_ptrs(
-            base_ptr=self.out_base,
+            base_ptr=self.out_base_ptr,
             mn_block=config.m_block,
             stride_seq=self.stride_om,
-            offs_mn=offs_m,
-            offs_k=offs_k,
+            offs_mn=config.copy_q_row_m_offs()
+            if not config.IS_SPLIT_KV
+            else config.mma_o_row_m_offs(),
+            offs_k=config.copy_q_col_k_offs()
+            if not config.IS_SPLIT_KV
+            else config.mma_o_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
     def make_lse_ptrs(
         self,
         config: AttnFwdConfig,
-        offs_m: gl.tensor,
     ) -> gl.tensor:
         """
-        Construct logsumexp pointers for the current M block.
+        Construct LSE pointers for the current M block.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
 
-        :return: logsumexp pointers of shape [TILE_M]
+        :return: LSE pointers of shape [TILE_M]
         """
         if config.PACK_GQA:
             return make_pack_gqa_ptrs(
-                base_ptr=self.lse_base,
+                base_ptr=self.lse_base_ptr,
                 m_block=config.m_block,
                 head_idx=config.head_idx,
                 stride_head=self.stride_lh,
                 stride_seq=1,
-                offs_m=offs_m,
-                offs_k=offs_m,
+                offs_m=config.mma_s_row_m_offs(),
+                offs_k=config.mma_s_row_m_offs(),
                 TILE_K=1,
                 QHEAD_PER_KVHEAD_PACKGQA=config.QHEAD_PER_KVHEAD_PACKGQA,
+                SWAP_AB=False,
             )
         return make_ptrs(
-            base_ptr=self.lse_base,
+            base_ptr=self.lse_base_ptr,
             mn_block=config.m_block,
             stride_seq=1,
-            offs_mn=offs_m,
+            offs_mn=config.mma_s_row_m_offs(),
             offs_k=None,
             TILE_K=1,
             SWAP_AB=False,
         )
 
     @gluon.jit
-    def make_m_predicate(
-        self,
-        config: AttnFwdConfig,
-        offs_m: gl.tensor,
-    ) -> gl.tensor:
+    def make_q_predicate(self, config: AttnFwdConfig) -> gl.tensor:
         """
-        Construct sequence length predicate for the current M block.
+        Construct the sequence length predicate for copying Q.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
 
-        :return: sequence length predicate
+        :return: Q sequence length predicate
         """
         return make_seqlen_predicate(
             mn_block=config.m_block,
             actual_seqlen=config.actual_seqlen_q,
-            offs_mn=offs_m,
+            offs_mn=config.copy_q_row_m_offs()[:, None],
             TILE_MN=config.TILE_M,
             QHEAD_PER_KVHEAD_PACKGQA=config.QHEAD_PER_KVHEAD_PACKGQA if config.PACK_GQA else 1,
         )
 
     @gluon.jit
-    def make_n_predicate(
+    def make_k_predicate(
         self,
         config: AttnFwdConfig,
         n_block: gl.tensor,
-        offs_n: gl.tensor,
     ) -> gl.tensor:
         """
-        Construct sequence length predicate for the current N block.
+        Construct the sequence length predicate for copying K.
 
         :param config: attention forward configuration
         :type config: AttnFwdConfig
         :param n_block: current N block index
         :type n_block: tensor
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
 
-        :return: sequence length predicate
+        :return: K sequence length predicate
         """
         return make_seqlen_predicate(
             mn_block=n_block,
             actual_seqlen=config.actual_seqlen_k,
-            offs_mn=offs_n,
+            offs_mn=config.copy_k_row_n_offs()[:, None],
             TILE_MN=config.TILE_N,
+        )
+
+    @gluon.jit
+    def make_v_predicate(
+        self,
+        config: AttnFwdConfig,
+        n_block: gl.tensor,
+    ) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying V.
+
+        :param config: attention forward configuration
+        :type config: AttnFwdConfig
+        :param n_block: current N block index
+        :type n_block: tensor
+
+        :return: V sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=n_block,
+            actual_seqlen=config.actual_seqlen_k,
+            offs_mn=config.copy_v_row_n_offs()[:, None],
+            TILE_MN=config.TILE_N,
+        )
+
+    @gluon.jit
+    def make_out_predicate(self, config: AttnFwdConfig) -> gl.tensor:
+        """
+        Construct the sequence length predicate for storing O.
+
+        :param config: attention forward configuration
+        :type config: AttnFwdConfig
+
+        :return: O sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=config.m_block,
+            actual_seqlen=config.actual_seqlen_q,
+            offs_mn=config.copy_q_row_m_offs()[:, None]
+            if not config.IS_SPLIT_KV
+            else config.mma_o_row_m_offs()[:, None],
+            TILE_MN=config.TILE_M,
+            QHEAD_PER_KVHEAD_PACKGQA=config.QHEAD_PER_KVHEAD_PACKGQA if config.PACK_GQA else 1,
+        )
+
+    @gluon.jit
+    def make_lse_predicate(self, config: AttnFwdConfig) -> gl.tensor:
+        """
+        Construct the sequence length predicate for storing LSE.
+
+        :param config: attention forward configuration
+        :type config: AttnFwdConfig
+
+        :return: LSE sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=config.m_block,
+            actual_seqlen=config.actual_seqlen_q,
+            offs_mn=config.mma_s_row_m_offs(),
+            TILE_MN=config.TILE_M,
+            QHEAD_PER_KVHEAD_PACKGQA=config.QHEAD_PER_KVHEAD_PACKGQA if config.PACK_GQA else 1,
         )
 
 
 @aggregate
 class AttnBwdPointerScheduler:
-    q_base: gl.tensor | gl.constexpr
-    k_base: gl.tensor | gl.constexpr
-    v_base: gl.tensor | gl.constexpr
-    do_base: gl.tensor | gl.constexpr
-    lse_base: gl.tensor | gl.constexpr
-    dpsum_base: gl.tensor | gl.constexpr
-    dq_accum_base: gl.tensor | gl.constexpr
-    dk_base: gl.tensor | gl.constexpr
-    dv_base: gl.tensor | gl.constexpr
+    q_base_ptr: gl.tensor | gl.constexpr
+    k_base_ptr: gl.tensor | gl.constexpr
+    v_base_ptr: gl.tensor | gl.constexpr
+    lse_base_ptr: gl.tensor | gl.constexpr
+    do_base_ptr: gl.tensor | gl.constexpr
+    dpsum_base_ptr: gl.tensor | gl.constexpr
+    dq_accum_base_ptr: gl.tensor | gl.constexpr
+    dk_base_ptr: gl.tensor | gl.constexpr
+    dv_base_ptr: gl.tensor | gl.constexpr
     stride_qm: gl.tensor
     stride_kn: gl.tensor
     stride_vn: gl.tensor
@@ -1834,15 +2382,15 @@ class AttnBwdPointerScheduler:
     @gluon.constexpr_function
     def __init__(
         self,
-        q_base,
-        k_base,
-        v_base,
-        do_base,
-        lse_base,
-        dpsum_base,
-        dq_accum_base,
-        dk_base,
-        dv_base,
+        q_base_ptr,
+        k_base_ptr,
+        v_base_ptr,
+        lse_base_ptr,
+        do_base_ptr,
+        dpsum_base_ptr,
+        dq_accum_base_ptr,
+        dk_base_ptr,
+        dv_base_ptr,
         stride_qm,
         stride_kn,
         stride_vn,
@@ -1851,15 +2399,17 @@ class AttnBwdPointerScheduler:
         stride_dkn,
         stride_dvn,
     ):
-        self.q_base = q_base if q_base is not None else gl.constexpr(None)
-        self.k_base = k_base if k_base is not None else gl.constexpr(None)
-        self.v_base = v_base if v_base is not None else gl.constexpr(None)
-        self.do_base = do_base if do_base is not None else gl.constexpr(None)
-        self.lse_base = lse_base if lse_base is not None else gl.constexpr(None)
-        self.dpsum_base = dpsum_base if dpsum_base is not None else gl.constexpr(None)
-        self.dq_accum_base = dq_accum_base if dq_accum_base is not None else gl.constexpr(None)
-        self.dk_base = dk_base if dk_base is not None else gl.constexpr(None)
-        self.dv_base = dv_base if dv_base is not None else gl.constexpr(None)
+        self.q_base_ptr = q_base_ptr if q_base_ptr is not None else gl.constexpr(None)
+        self.k_base_ptr = k_base_ptr if k_base_ptr is not None else gl.constexpr(None)
+        self.v_base_ptr = v_base_ptr if v_base_ptr is not None else gl.constexpr(None)
+        self.lse_base_ptr = lse_base_ptr if lse_base_ptr is not None else gl.constexpr(None)
+        self.do_base_ptr = do_base_ptr if do_base_ptr is not None else gl.constexpr(None)
+        self.dpsum_base_ptr = dpsum_base_ptr if dpsum_base_ptr is not None else gl.constexpr(None)
+        self.dq_accum_base_ptr = (
+            dq_accum_base_ptr if dq_accum_base_ptr is not None else gl.constexpr(None)
+        )
+        self.dk_base_ptr = dk_base_ptr if dk_base_ptr is not None else gl.constexpr(None)
+        self.dv_base_ptr = dv_base_ptr if dv_base_ptr is not None else gl.constexpr(None)
         self.stride_qm = stride_qm
         self.stride_kn = stride_kn
         self.stride_vn = stride_vn
@@ -1875,8 +2425,8 @@ class AttnBwdPointerScheduler:
         Q: gl.tensor = None,
         K: gl.tensor = None,
         V: gl.tensor = None,
-        dO: gl.tensor = None,
         LSELog2: gl.tensor = None,
+        dO: gl.tensor = None,
         dPsum: gl.tensor = None,
         dQaccum: gl.tensor = None,
         dK: gl.tensor = None,
@@ -1890,11 +2440,11 @@ class AttnBwdPointerScheduler:
         stride_vb: gl.tensor = 0,
         stride_vh: gl.tensor = 0,
         stride_vn: gl.tensor = 0,
+        stride_lb: gl.tensor = 0,
+        stride_lh: gl.tensor = 0,
         stride_dob: gl.tensor = 0,
         stride_doh: gl.tensor = 0,
         stride_dom: gl.tensor = 0,
-        stride_lb: gl.tensor = 0,
-        stride_lh: gl.tensor = 0,
         stride_pb: gl.tensor = 0,
         stride_ph: gl.tensor = 0,
         stride_dqab: gl.tensor = 0,
@@ -1908,95 +2458,89 @@ class AttnBwdPointerScheduler:
         stride_dvh: gl.tensor = 0,
         stride_dvn: gl.tensor = 0,
         stride_dvs: gl.tensor = 0,
-        HAS_CU_SEQLENS_Q: gl.constexpr = False,
-        HAS_CU_SEQLENS_K: gl.constexpr = False,
     ) -> "AttnBwdPointerScheduler":
         """
         Build backward base pointers.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
-        :param Q: query tensor base pointer
+        :param Q: Q tensor base pointer
         :type Q: tensor
-        :param K: key tensor base pointer
+        :param K: K tensor base pointer
         :type K: tensor
-        :param V: value tensor base pointer
+        :param V: V tensor base pointer
         :type V: tensor
-        :param dO: output gradient tensor base pointer
-        :type dO: tensor
-        :param LSELog2: log2-domain logsumexp tensor base pointer
+        :param LSELog2: LSELog2 tensor base pointer
         :type LSELog2: tensor
-        :param dPsum: softmax gradient sum tensor base pointer
+        :param dO: dO tensor base pointer
+        :type dO: tensor
+        :param dPsum: dPsum tensor base pointer
         :type dPsum: tensor
-        :param dQaccum: accumulated query gradient tensor base pointer
+        :param dQaccum: dQaccum tensor base pointer
         :type dQaccum: tensor
-        :param dK: key gradient tensor base pointer
+        :param dK: dK tensor base pointer
         :type dK: tensor
-        :param dV: value gradient tensor base pointer
+        :param dV: dV tensor base pointer
         :type dV: tensor
-        :param stride_qb: query batch stride
+        :param stride_qb: Q batch stride
         :type stride_qb: tensor
-        :param stride_qh: query head stride
+        :param stride_qh: Q head stride
         :type stride_qh: tensor
-        :param stride_qm: query sequence stride
+        :param stride_qm: Q sequence stride
         :type stride_qm: tensor
-        :param stride_kb: key batch stride
+        :param stride_kb: K batch stride
         :type stride_kb: tensor
-        :param stride_kh: key head stride
+        :param stride_kh: K head stride
         :type stride_kh: tensor
-        :param stride_kn: key sequence stride
+        :param stride_kn: K sequence stride
         :type stride_kn: tensor
-        :param stride_vb: value batch stride
+        :param stride_vb: V batch stride
         :type stride_vb: tensor
-        :param stride_vh: value head stride
+        :param stride_vh: V head stride
         :type stride_vh: tensor
-        :param stride_vn: value sequence stride
+        :param stride_vn: V sequence stride
         :type stride_vn: tensor
-        :param stride_dob: output gradient batch stride
-        :type stride_dob: tensor
-        :param stride_doh: output gradient head stride
-        :type stride_doh: tensor
-        :param stride_dom: output gradient sequence stride
-        :type stride_dom: tensor
-        :param stride_lb: logsumexp batch stride
+        :param stride_lb: LSELog2 batch stride
         :type stride_lb: tensor
-        :param stride_lh: logsumexp head stride
+        :param stride_lh: LSELog2 head stride
         :type stride_lh: tensor
-        :param stride_pb: softmax gradient sum batch stride
+        :param stride_dob: dO batch stride
+        :type stride_dob: tensor
+        :param stride_doh: dO head stride
+        :type stride_doh: tensor
+        :param stride_dom: dO sequence stride
+        :type stride_dom: tensor
+        :param stride_pb: dPsum batch stride
         :type stride_pb: tensor
-        :param stride_ph: softmax gradient sum head stride
+        :param stride_ph: dPsum head stride
         :type stride_ph: tensor
-        :param stride_dqab: accumulated query gradient batch stride
+        :param stride_dqab: dQaccum batch stride
         :type stride_dqab: tensor
-        :param stride_dqah: accumulated query gradient head stride
+        :param stride_dqah: dQaccum head stride
         :type stride_dqah: tensor
-        :param stride_dqam: accumulated query gradient sequence stride
+        :param stride_dqam: dQaccum sequence stride
         :type stride_dqam: tensor
-        :param stride_dkb: key gradient batch stride
+        :param stride_dkb: dK batch stride
         :type stride_dkb: tensor
-        :param stride_dkh: key gradient head stride
+        :param stride_dkh: dK head stride
         :type stride_dkh: tensor
-        :param stride_dkn: key gradient sequence stride
+        :param stride_dkn: dK sequence stride
         :type stride_dkn: tensor
-        :param stride_dks: key gradient split stride
+        :param stride_dks: dK split stride
         :type stride_dks: tensor
-        :param stride_dvb: value gradient batch stride
+        :param stride_dvb: dV batch stride
         :type stride_dvb: tensor
-        :param stride_dvh: value gradient head stride
+        :param stride_dvh: dV head stride
         :type stride_dvh: tensor
-        :param stride_dvn: value gradient sequence stride
+        :param stride_dvn: dV sequence stride
         :type stride_dvn: tensor
-        :param stride_dvs: value gradient split stride
+        :param stride_dvs: dV split stride
         :type stride_dvs: tensor
-        :param HAS_CU_SEQLENS_Q: boolean flag indicating if packed query sequences are used
-        :type HAS_CU_SEQLENS_Q: bool
-        :param HAS_CU_SEQLENS_K: boolean flag indicating if packed key sequences are used
-        :type HAS_CU_SEQLENS_K: bool
 
         :return: backward pointer scheduler for the selected batch, head, and split
         """
         # Initialize base pointers
-        q_base = (
+        q_base_ptr = (
             offset_batch_Q(
                 base_ptr=Q + config.head_idx * stride_qh,
                 batch_idx=config.batch_idx,
@@ -2004,13 +2548,13 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_qb,
                 stride_seq=stride_qm,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=False,
             )
             if Q is not None
             else None
         )
-        k_base = (
+        k_base_ptr = (
             offset_batch_K(
                 base_ptr=K + config.head_kv_idx * stride_kh,
                 batch_idx=config.batch_idx,
@@ -2018,13 +2562,13 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_k,
                 stride_batch=stride_kb,
                 stride_seq=stride_kn,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_K,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
                 USE_PADDED=False,
             )
             if K is not None
             else None
         )
-        v_base = (
+        v_base_ptr = (
             offset_batch_K(
                 base_ptr=V + config.head_kv_idx * stride_vh,
                 batch_idx=config.batch_idx,
@@ -2032,27 +2576,13 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_k,
                 stride_batch=stride_vb,
                 stride_seq=stride_vn,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_K,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
                 USE_PADDED=False,
             )
             if V is not None
             else None
         )
-        do_base = (
-            offset_batch_Q(
-                base_ptr=dO + config.head_idx * stride_doh,
-                batch_idx=config.batch_idx,
-                offset=config.offset_q,
-                padded_offset=config.padded_offset_q,
-                stride_batch=stride_dob,
-                stride_seq=stride_dom,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
-                USE_PADDED=False,
-            )
-            if dO is not None
-            else None
-        )
-        lse_base = (
+        lse_base_ptr = (
             offset_batch_Q(
                 base_ptr=LSELog2 + config.head_idx * stride_lh,
                 batch_idx=config.batch_idx,
@@ -2060,13 +2590,27 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_lb,
                 stride_seq=1,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=True,
             )
             if LSELog2 is not None
             else None
         )
-        dpsum_base = (
+        do_base_ptr = (
+            offset_batch_Q(
+                base_ptr=dO + config.head_idx * stride_doh,
+                batch_idx=config.batch_idx,
+                offset=config.offset_q,
+                padded_offset=config.padded_offset_q,
+                stride_batch=stride_dob,
+                stride_seq=stride_dom,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
+                USE_PADDED=False,
+            )
+            if dO is not None
+            else None
+        )
+        dpsum_base_ptr = (
             offset_batch_Q(
                 base_ptr=dPsum + config.head_idx * stride_ph,
                 batch_idx=config.batch_idx,
@@ -2074,13 +2618,13 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_pb,
                 stride_seq=1,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=True,
             )
             if dPsum is not None
             else None
         )
-        dq_accum_base = (
+        dq_accum_base_ptr = (
             offset_batch_Q(
                 base_ptr=dQaccum + config.head_idx * stride_dqah,
                 batch_idx=config.batch_idx,
@@ -2088,13 +2632,13 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_q,
                 stride_batch=stride_dqab,
                 stride_seq=stride_dqam,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_Q,
                 USE_PADDED=True,
             )
             if dQaccum is not None
             else None
         )
-        dk_base = (
+        dk_base_ptr = (
             offset_batch_K(
                 base_ptr=dK + config.head_kv_idx * stride_dkh,
                 batch_idx=config.batch_idx,
@@ -2102,13 +2646,13 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_k,
                 stride_batch=stride_dkb,
                 stride_seq=stride_dkn,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_K,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
                 USE_PADDED=True,
             )
             if dK is not None
             else None
         )
-        dv_base = (
+        dv_base_ptr = (
             offset_batch_K(
                 base_ptr=dV + config.head_kv_idx * stride_dvh,
                 batch_idx=config.batch_idx,
@@ -2116,7 +2660,7 @@ class AttnBwdPointerScheduler:
                 padded_offset=config.padded_offset_k,
                 stride_batch=stride_dvb,
                 stride_seq=stride_dvn,
-                HAS_CU_SEQLENS=HAS_CU_SEQLENS_K,
+                HAS_CU_SEQLENS=config.HAS_CU_SEQLENS_K,
                 USE_PADDED=True,
             )
             if dV is not None
@@ -2125,19 +2669,21 @@ class AttnBwdPointerScheduler:
 
         # For split QO, offset key and value gradients base pointers by split_idx
         if config.IS_SPLIT_QO:
-            dk_base += config.split_idx * stride_dks
-            dv_base += config.split_idx * stride_dvs
+            if dK is not None:
+                dk_base_ptr += config.split_idx * stride_dks
+            if dV is not None:
+                dv_base_ptr += config.split_idx * stride_dvs
 
         return AttnBwdPointerScheduler(
-            q_base,
-            k_base,
-            v_base,
-            do_base,
-            lse_base,
-            dpsum_base,
-            dq_accum_base,
-            dk_base,
-            dv_base,
+            q_base_ptr,
+            k_base_ptr,
+            v_base_ptr,
+            lse_base_ptr,
+            do_base_ptr,
+            dpsum_base_ptr,
+            dq_accum_base_ptr,
+            dk_base_ptr,
+            dv_base_ptr,
             gl.to_tensor(stride_qm),
             gl.to_tensor(stride_kn),
             gl.to_tensor(stride_vn),
@@ -2152,88 +2698,105 @@ class AttnBwdPointerScheduler:
         self,
         config: AttnBwdConfig,
         m_block: gl.tensor,
-        offs_m: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct query pointers for an M block.
+        Construct Q pointers for an M block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
         :param m_block: block index along the M dimension
         :type m_block: tensor
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the M dimension
+        :type SWAP_AB: bool
 
-        :return: query pointers of shape [TILE_M, TILE_K]
+        :return: Q pointers of shape [TILE_M, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_M]
         """
         return make_ptrs(
-            base_ptr=self.q_base,
+            base_ptr=self.q_base_ptr,
             mn_block=m_block,
             stride_seq=self.stride_qm,
-            offs_mn=offs_m,
-            offs_k=offs_k,
+            offs_mn=config.copy_q_row_m_offs(),
+            offs_k=config.copy_q_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
     def make_k_ptrs(
         self,
         config: AttnBwdConfig,
-        offs_n: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct key pointers for the current N block.
+        Construct K pointers for the current N block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the N dimension
+        :type SWAP_AB: bool
 
-        :return: key pointers of shape [TILE_N, TILE_K]
+        :return: K pointers of shape [TILE_N, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_N]
         """
         return make_ptrs(
-            base_ptr=self.k_base,
+            base_ptr=self.k_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_kn,
-            offs_mn=offs_n,
-            offs_k=offs_k,
+            offs_mn=config.copy_k_row_n_offs(),
+            offs_k=config.copy_k_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
     def make_v_ptrs(
         self,
         config: AttnBwdConfig,
-        offs_n: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct value pointers for the current N block.
+        Construct V pointers for the current N block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the N dimension
+        :type SWAP_AB: bool
 
-        :return: value pointers of shape [TILE_N, TILE_K]
+        :return: V pointers of shape [TILE_N, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_N]
         """
         return make_ptrs(
-            base_ptr=self.v_base,
+            base_ptr=self.v_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_vn,
-            offs_mn=offs_n,
-            offs_k=offs_k,
+            offs_mn=config.copy_v_row_n_offs(),
+            offs_k=config.copy_v_col_k_offs(),
             TILE_K=config.TILE_K,
+            SWAP_AB=SWAP_AB,
+        )
+
+    @gluon.jit
+    def make_lse_ptrs(
+        self,
+        config: AttnBwdConfig,
+        m_block: gl.tensor,
+    ) -> gl.tensor:
+        """
+        Construct LSE pointers for an M block.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+        :param m_block: block index along the M dimension
+        :type m_block: tensor
+
+        :return: LSE pointers of shape [TILE_M]
+        """
+        return make_ptrs(
+            base_ptr=self.lse_base_ptr,
+            mn_block=m_block,
+            stride_seq=1,
+            offs_mn=config.copy_q_row_m_offs(),
+            offs_k=None,
+            TILE_K=1,
             SWAP_AB=False,
         )
 
@@ -2242,60 +2805,28 @@ class AttnBwdPointerScheduler:
         self,
         config: AttnBwdConfig,
         m_block: gl.tensor,
-        offs_m: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct output gradient pointers for an M block.
+        Construct dO pointers for an M block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
         :param m_block: block index along the M dimension
         :type m_block: tensor
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the M dimension
+        :type SWAP_AB: bool
 
-        :return: output gradient pointers of shape [TILE_M, TILE_K]
+        :return: dO pointers of shape [TILE_M, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_M]
         """
         return make_ptrs(
-            base_ptr=self.do_base,
+            base_ptr=self.do_base_ptr,
             mn_block=m_block,
             stride_seq=self.stride_dom,
-            offs_mn=offs_m,
-            offs_k=offs_k,
+            offs_mn=config.copy_do_row_m_offs(),
+            offs_k=config.copy_do_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
-        )
-
-    @gluon.jit
-    def make_lse_ptrs(
-        self,
-        config: AttnBwdConfig,
-        m_block: gl.tensor,
-        offs_m: gl.tensor,
-    ) -> gl.tensor:
-        """
-        Construct logsumexp pointers for an M block.
-
-        :param config: attention backward configuration
-        :type config: AttnBwdConfig
-        :param m_block: block index along the M dimension
-        :type m_block: tensor
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
-
-        :return: logsumexp pointers of shape [TILE_M]
-        """
-        return make_ptrs(
-            base_ptr=self.lse_base,
-            mn_block=m_block,
-            stride_seq=1,
-            offs_mn=offs_m,
-            offs_k=None,
-            TILE_K=1,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
@@ -2303,25 +2834,22 @@ class AttnBwdPointerScheduler:
         self,
         config: AttnBwdConfig,
         m_block: gl.tensor,
-        offs_m: gl.tensor,
     ) -> gl.tensor:
         """
-        Construct softmax gradient sum pointers for an M block.
+        Construct dPsum pointers for an M block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
         :param m_block: block index along the M dimension
         :type m_block: tensor
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
 
-        :return: softmax gradient sum pointers of shape [TILE_M]
+        :return: dPsum pointers of shape [TILE_M]
         """
         return make_ptrs(
-            base_ptr=self.dpsum_base,
+            base_ptr=self.dpsum_base_ptr,
             mn_block=m_block,
             stride_seq=1,
-            offs_mn=offs_m,
+            offs_mn=config.copy_do_row_m_offs(),
             offs_k=None,
             TILE_K=1,
             SWAP_AB=False,
@@ -2332,138 +2860,206 @@ class AttnBwdPointerScheduler:
         self,
         config: AttnBwdConfig,
         m_block: gl.tensor,
-        offs_m: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = True,
     ) -> gl.tensor:
         """
-        Construct accumulated query gradient pointers for an M block.
+        Construct dQaccum pointers for an M block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
         :param m_block: block index along the M dimension
         :type m_block: tensor
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the M dimension
+        :type SWAP_AB: bool
 
-        :return: accumulated query gradient pointers of shape [TILE_K, TILE_M]
+        :return: dQaccum pointers of shape [TILE_M, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_M]
         """
         return make_ptrs(
-            base_ptr=self.dq_accum_base,
+            base_ptr=self.dq_accum_base_ptr,
             mn_block=m_block,
             stride_seq=self.stride_dqam,
-            offs_mn=offs_m,
-            offs_k=offs_k,
+            offs_mn=config.mma_dq_col_m_offs(),
+            offs_k=config.mma_dq_row_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=True,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
     def make_dk_ptrs(
         self,
         config: AttnBwdConfig,
-        offs_n: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct key gradient pointers for the current N block.
+        Construct dK pointers for the current N block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the N dimension
+        :type SWAP_AB: bool
 
-        :return: key gradient pointers of shape [TILE_N, TILE_K]
+        :return: dK pointers of shape [TILE_N, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_N]
         """
         return make_ptrs(
-            base_ptr=self.dk_base,
+            base_ptr=self.dk_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_dkn,
-            offs_mn=offs_n,
-            offs_k=offs_k,
+            offs_mn=config.mma_dk_row_n_offs(),
+            offs_k=config.mma_dk_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
     def make_dv_ptrs(
         self,
         config: AttnBwdConfig,
-        offs_n: gl.tensor,
-        offs_k: gl.tensor,
+        SWAP_AB: gl.constexpr = False,
     ) -> gl.tensor:
         """
-        Construct value gradient pointers for the current N block.
+        Construct dV pointers for the current N block.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
-        :param offs_k: offsets within the K dimension
-        :type offs_k: tensor
+        :param SWAP_AB: whether the K dimension precedes the N dimension
+        :type SWAP_AB: bool
 
-        :return: value gradient pointers of shape [TILE_N, TILE_K]
+        :return: dV pointers of shape [TILE_N, TILE_K] if SWAP_AB is False, else [TILE_K, TILE_N]
         """
         return make_ptrs(
-            base_ptr=self.dv_base,
+            base_ptr=self.dv_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_dvn,
-            offs_mn=offs_n,
-            offs_k=offs_k,
+            offs_mn=config.mma_dv_row_n_offs(),
+            offs_k=config.mma_dv_col_k_offs(),
             TILE_K=config.TILE_K,
-            SWAP_AB=False,
+            SWAP_AB=SWAP_AB,
         )
 
     @gluon.jit
-    def make_m_predicate(
+    def make_q_predicate(
         self,
         config: AttnBwdConfig,
         m_block: gl.tensor,
-        offs_m: gl.tensor,
     ) -> gl.tensor:
         """
-        Construct sequence length predicate for the current M block.
+        Construct the sequence length predicate for copying Q.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
         :param m_block: current M block index
         :type m_block: tensor
-        :param offs_m: offsets within the M dimension
-        :type offs_m: tensor
 
-        :return: sequence length predicate
+        :return: Q sequence length predicate
         """
         return make_seqlen_predicate(
             mn_block=m_block,
             actual_seqlen=config.actual_seqlen_q,
-            offs_mn=offs_m,
+            offs_mn=config.copy_q_row_m_offs()[:, None],
             TILE_MN=config.TILE_M,
         )
 
     @gluon.jit
-    def make_n_predicate(
-        self,
-        config: AttnBwdConfig,
-        offs_n: gl.tensor,
-    ) -> gl.tensor:
+    def make_k_predicate(self, config: AttnBwdConfig) -> gl.tensor:
         """
-        Construct sequence length predicate for the current N block.
+        Construct the sequence length predicate for copying K.
 
         :param config: attention backward configuration
         :type config: AttnBwdConfig
-        :param offs_n: offsets within the N dimension
-        :type offs_n: tensor
 
-        :return: sequence length predicate
+        :return: K sequence length predicate
         """
         return make_seqlen_predicate(
             mn_block=config.n_block,
             actual_seqlen=config.actual_seqlen_k,
-            offs_mn=offs_n,
+            offs_mn=config.copy_k_row_n_offs()[:, None],
             TILE_MN=config.TILE_N,
+        )
+
+    @gluon.jit
+    def make_v_predicate(self, config: AttnBwdConfig) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying V.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+
+        :return: V sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=config.n_block,
+            actual_seqlen=config.actual_seqlen_k,
+            offs_mn=config.copy_v_row_n_offs()[:, None],
+            TILE_MN=config.TILE_N,
+        )
+
+    @gluon.jit
+    def make_lse_predicate(
+        self,
+        config: AttnBwdConfig,
+        m_block: gl.tensor,
+    ) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying LSE.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+        :param m_block: current M block index
+        :type m_block: tensor
+
+        :return: LSE sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=m_block,
+            actual_seqlen=config.actual_seqlen_q,
+            offs_mn=config.copy_q_row_m_offs(),
+            TILE_MN=config.TILE_M,
+        )
+
+    @gluon.jit
+    def make_do_predicate(
+        self,
+        config: AttnBwdConfig,
+        m_block: gl.tensor,
+    ) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying dO.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+        :param m_block: current M block index
+        :type m_block: tensor
+
+        :return: dO sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=m_block,
+            actual_seqlen=config.actual_seqlen_q,
+            offs_mn=config.copy_do_row_m_offs()[:, None],
+            TILE_MN=config.TILE_M,
+        )
+
+    @gluon.jit
+    def make_dpsum_predicate(
+        self,
+        config: AttnBwdConfig,
+        m_block: gl.tensor,
+    ) -> gl.tensor:
+        """
+        Construct the sequence length predicate for copying dPsum.
+
+        :param config: attention backward configuration
+        :type config: AttnBwdConfig
+        :param m_block: current M block index
+        :type m_block: tensor
+
+        :return: dPsum sequence length predicate
+        """
+        return make_seqlen_predicate(
+            mn_block=m_block,
+            actual_seqlen=config.actual_seqlen_q,
+            offs_mn=config.copy_do_row_m_offs(),
+            TILE_MN=config.TILE_M,
         )
 
 
@@ -2622,7 +3218,11 @@ class SoftmaxScheduler:
     value_scale: gl.tensor
 
     @gluon.constexpr_function
-    def __init__(self, softmax_scale_log2, value_scale):
+    def __init__(
+        self,
+        softmax_scale_log2,
+        value_scale,
+    ):
         self.softmax_scale_log2 = softmax_scale_log2
         self.value_scale = value_scale
 
@@ -2670,7 +3270,7 @@ class SoftmaxScheduler:
         :param PARTIAL_SUM: boolean flag indicating if partial sums are retained
         :type PARTIAL_SUM: bool
 
-        :return p: online softmax probabilities for the current score
+        :return rP: online softmax probabilities for the current score
         :return row_max_new: updated running maximum values per row
         :return row_sum_new: updated running sum values per row
         :return row_scale: scaling factors for the previous output accumulator
@@ -2692,6 +3292,7 @@ class SoftmaxScheduler:
         row_max: gl.tensor,
         row_sum: gl.tensor,
         softmax_threshold_log2: gl.tensor,
+        PRED_SCOPE: gl.constexpr = None,
     ) -> tuple[gl.tensor, gl.tensor]:
         """
         Determine whether the current score can be skipped.
@@ -2704,6 +3305,8 @@ class SoftmaxScheduler:
         :type row_sum: tensor
         :param softmax_threshold_log2: softmax threshold in log2-domain
         :type softmax_threshold_log2: tensor
+        :param PRED_SCOPE: predicate reduction scope
+        :type PRED_SCOPE: str
 
         :return is_skip: boolean indicating whether the block can be skipped
         :return row_max_curr: current row maximum values
@@ -2714,6 +3317,7 @@ class SoftmaxScheduler:
             row_sum=row_sum,
             scale_log2=self.softmax_scale_log2,
             softmax_threshold_log2=softmax_threshold_log2,
+            PRED_SCOPE=PRED_SCOPE,
         )
 
     @gluon.jit
@@ -2721,6 +3325,7 @@ class SoftmaxScheduler:
         self,
         rPlog2: gl.tensor,
         softmax_threshold_log2: gl.tensor,
+        PRED_SCOPE: gl.constexpr = None,
     ) -> gl.tensor:
         """
         Determine whether the current block can be skipped based on the softmax threshold.
@@ -2729,12 +3334,15 @@ class SoftmaxScheduler:
         :type rPlog2: tensor
         :param softmax_threshold_log2: softmax threshold in log2-domain
         :type softmax_threshold_log2: tensor
+        :param PRED_SCOPE: predicate reduction scope
+        :type PRED_SCOPE: str
 
         :return is_skip: boolean indicating whether the block can be skipped
         """
         return prob_skip(
             rPlog2=rPlog2,
             softmax_threshold_log2=softmax_threshold_log2,
+            PRED_SCOPE=PRED_SCOPE,
         )
 
     @gluon.jit
@@ -2779,7 +3387,7 @@ class SoftmaxScheduler:
         :type CHECK_NAN: bool
 
         :return row_scale: final scaling factors for the output accumulator
-        :return lse: final logsumexp values per row
+        :return rLSE: final logsumexp values per row
         """
         return finalize(
             row_max=row_max,
@@ -2789,3 +3397,21 @@ class SoftmaxScheduler:
             IS_LOG2=IS_LOG2,
             CHECK_NAN=CHECK_NAN,
         )
+
+    @gluon.jit
+    def reduce_pred(
+        self,
+        predicates: gl.tensor,
+        SCOPE: gl.constexpr = None,
+    ) -> gl.tensor:
+        """
+        Reduce predicates with logical AND over the current execution partition.
+
+        :param predicates: boolean predicate tensor of any rank
+        :type predicates: tensor
+        :param SCOPE: reduction scope, "warp", "cta", "partition", or None to skip reduction
+        :type SCOPE: str
+
+        :return: boolean indicating whether all predicates in the execution partition are true
+        """
+        return reduce_pred(predicates, SCOPE=SCOPE)

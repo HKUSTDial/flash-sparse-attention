@@ -23,17 +23,20 @@ from flash_sparse_attn.ops.gluon.softmax import check_neginf
             not args["HAS_CU_SEQLENS_Q"]
             and not args["HAS_SEQUSED_Q"]
             and args["seqlen_q"] % args["TILE_M"] == 0
+            and args["seqlen_q"] % args["PADDED_TILE_M"] == 0
         ),
     }
 )
 @gluon.jit(repr=bwd_preprocess_repr)
 def _bwd_preprocess_kernel(
-    Out,
-    dO,
-    dPsum,
-    LSE,
-    LSELog2,
-    dQaccum,
+    mOut,
+    mdO,
+    mdPsum,
+    mLSE,
+    mLSELog2,
+    mdQaccum,
+    mCuSeqlensQ,
+    mSeqUsedQ,
     stride_ob,
     stride_oh,
     stride_om,
@@ -52,8 +55,6 @@ def _bwd_preprocess_kernel(
     stride_dqab,
     stride_dqah,
     stride_dqam,
-    cu_seqlens_q,
-    seqused_q,
     seqlen_q,
     num_heads_q,
     HAS_CU_SEQLENS_Q: gl.constexpr,
@@ -65,7 +66,7 @@ def _bwd_preprocess_kernel(
     num_warps: gl.constexpr,
 ):
     warp_size: gl.constexpr = 32
-    element_bits: gl.constexpr = Out.dtype.element_ty.primitive_bitwidth
+    element_bits: gl.constexpr = mOut.dtype.element_ty.primitive_bitwidth
     elements_per_thread: gl.constexpr = 128 // element_bits
     copy_atom_k: gl.constexpr = min(TILE_K, 1024 // element_bits)
     threads_per_row: gl.constexpr = copy_atom_k // elements_per_thread
@@ -109,8 +110,8 @@ def _bwd_preprocess_kernel(
     offset_q, padded_offset_q, actual_seqlen_q = get_seqlen_info(
         batch_idx=batch_idx,
         seqlen_static=seqlen_q,
-        cu_seqlens=cu_seqlens_q,
-        seqused=seqused_q,
+        cu_seqlens=mCuSeqlensQ,
+        seqused=mSeqUsedQ,
         TILE_MN=PADDED_TILE_M,
         HAS_CU_SEQLENS=HAS_CU_SEQLENS_Q,
         HAS_SEQUSED=HAS_SEQUSED_Q,
@@ -118,7 +119,7 @@ def _bwd_preprocess_kernel(
 
     # Initialize base pointers
     mO_base_ptr = offset_batch_Q(
-        Out + head_idx * stride_oh,
+        mOut + head_idx * stride_oh,
         batch_idx,
         offset_q,
         padded_offset_q,
@@ -128,7 +129,7 @@ def _bwd_preprocess_kernel(
         USE_PADDED=False,
     )
     mdO_base_ptr = offset_batch_Q(
-        dO + head_idx * stride_doh,
+        mdO + head_idx * stride_doh,
         batch_idx,
         offset_q,
         padded_offset_q,
@@ -138,7 +139,7 @@ def _bwd_preprocess_kernel(
         USE_PADDED=False,
     )
     mdPsum_base_ptr = offset_batch_Q(
-        dPsum + head_idx * stride_ph,
+        mdPsum + head_idx * stride_ph,
         batch_idx,
         offset_q,
         padded_offset_q,
@@ -148,7 +149,7 @@ def _bwd_preprocess_kernel(
         USE_PADDED=True,
     )
     mLSE_base_ptr = offset_batch_Q(
-        LSE + head_idx * stride_lh,
+        mLSE + head_idx * stride_lh,
         batch_idx,
         offset_q,
         padded_offset_q,
@@ -158,7 +159,7 @@ def _bwd_preprocess_kernel(
         USE_PADDED=False,
     )
     mLSElog2_base_ptr = offset_batch_Q(
-        LSELog2 + head_idx * stride_l2h,
+        mLSELog2 + head_idx * stride_l2h,
         batch_idx,
         offset_q,
         padded_offset_q,
@@ -168,7 +169,7 @@ def _bwd_preprocess_kernel(
         USE_PADDED=True,
     )
     mdQaccum_base_ptr = offset_batch_Q(
-        dQaccum + head_idx * stride_dqah,
+        mdQaccum + head_idx * stride_dqah,
         batch_idx,
         offset_q,
         padded_offset_q,
@@ -269,7 +270,7 @@ def _bwd_preprocess_kernel(
     if not EVEN_M:
         pdPsum = make_seqlen_predicate(
             m_block,
-            actual_seqlen_q,
+            gl.cdiv(actual_seqlen_q, PADDED_TILE_M) * PADDED_TILE_M,
             copy_raw_m_offs,
             TILE_MN=TILE_M,
         )
@@ -298,7 +299,7 @@ def _bwd_preprocess_kernel(
     if not EVEN_M:
         pLSElog2 = make_seqlen_predicate(
             m_block,
-            actual_seqlen_q,
+            gl.cdiv(actual_seqlen_q, PADDED_TILE_M) * PADDED_TILE_M,
             copy_raw_m_offs,
             TILE_MN=TILE_M,
         )
@@ -325,7 +326,6 @@ def _flash_attn_bwd_preprocess(
     lse: torch.Tensor,
     lse_log2: torch.Tensor,
     dq_accum: torch.Tensor,
-    head_dim: int,
     cu_seqlens_q: Optional[torch.Tensor] = None,
     seqused_q: Optional[torch.Tensor] = None,
     max_seqlen_q: Optional[int] = None,
@@ -335,9 +335,9 @@ def _flash_attn_bwd_preprocess(
 ):
     is_varlen = cu_seqlens_q is not None
     if not is_varlen:
-        batch_size, seqlen_q, num_heads_q, _ = out.shape
+        batch_size, seqlen_q, num_heads_q, head_dim = out.shape
     else:
-        total_q, num_heads_q, _ = out.shape
+        total_q, num_heads_q, head_dim = out.shape
         batch_size = cu_seqlens_q.shape[0] - 1
         seqlen_q = max_seqlen_q if max_seqlen_q is not None else total_q
 
@@ -350,7 +350,7 @@ def _flash_attn_bwd_preprocess(
     # Get the grid for the kernel launch
     grid = get_bwd_preprocess_grid(
         batch_size=batch_size,
-        seqlen_q=seqlen_q,
+        seqlen_q=triton.cdiv(seqlen_q, PADDED_TILE_M) * PADDED_TILE_M,
         num_heads_q=num_heads_q,
     )
 
@@ -362,6 +362,8 @@ def _flash_attn_bwd_preprocess(
         lse,
         lse_log2,
         dq_accum,
+        cu_seqlens_q,
+        seqused_q,
         out.stride(0) if not is_varlen else 0,
         out.stride(-2),
         out.stride(-3),
@@ -380,8 +382,6 @@ def _flash_attn_bwd_preprocess(
         dq_accum.stride(0) if not is_varlen else 0,
         dq_accum.stride(-3),
         dq_accum.stride(-2),
-        cu_seqlens_q,
-        seqused_q,
         seqlen_q,
         num_heads_q,
         HAS_CU_SEQLENS_Q=is_varlen,

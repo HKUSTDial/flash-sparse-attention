@@ -43,32 +43,71 @@ def _bwd_inner_sm80_kernel(
     sQ,
     sK,
     sV,
+    sLSE,
     sdO,
+    sdPsum,
     sP,
     sdS,
-    sLSE,
-    sdPsum,
     acc_dK,
     acc_dV,
     m_block,
     m_block_max,
     q_stage,
-    mma_layout: gl.constexpr,
-    IS_MASK: gl.constexpr,
-    MASK_SEQLEN: gl.constexpr,
-    MASK_CAUSAL: gl.constexpr,
-    MASK_LOCAL: gl.constexpr,
-    MASK_SINK: gl.constexpr,
+    IS_MASK: gl.constexpr = False,
+    MASK_SEQLEN: gl.constexpr = False,
+    MASK_CAUSAL: gl.constexpr = False,
+    MASK_LOCAL: gl.constexpr = False,
+    MASK_SINK: gl.constexpr = False,
 ):
     # MMA operand layouts
-    mma_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+    mma_s_lhs_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0,
-        parent=mma_layout,
+        parent=config.mma_s_layout,
         k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
     )
-    mma_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+    mma_s_rhs_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1,
-        parent=mma_layout,
+        parent=config.mma_s_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dp_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0,
+        parent=config.mma_dp_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dp_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1,
+        parent=config.mma_dp_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dq_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0,
+        parent=config.mma_dq_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dq_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1,
+        parent=config.mma_dq_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dk_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0,
+        parent=config.mma_dk_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dk_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1,
+        parent=config.mma_dk_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dv_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0,
+        parent=config.mma_dv_layout,
+        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+    )
+    mma_dv_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1,
+        parent=config.mma_dv_layout,
         k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
     )
 
@@ -80,13 +119,13 @@ def _bwd_inner_sm80_kernel(
     gl.barrier()
 
     # Compute S
-    acc_S = gl.zeros([config.TILE_N, config.TILE_M], gl.float32, mma_layout)
+    acc_S = gl.zeros([config.TILE_N, config.TILE_M], gl.float32, config.mma_s_layout)
     acc_S = gemm(
         acc=acc_S,
         sA=sK,
         sB=sQ.index(q_stage).permute((1, 0)),
-        lhs_layout=mma_lhs_layout,
-        rhs_layout=mma_rhs_layout,
+        lhs_layout=mma_s_lhs_layout,
+        rhs_layout=mma_s_rhs_layout,
     )
 
     if IS_MASK:
@@ -94,8 +133,8 @@ def _bwd_inner_sm80_kernel(
         acc_S = mask_sched.apply_mask(
             acc_S,
             m_block,
-            config.mma_col_m_offs(),
-            config.mma_row_n_offs(),
+            config.mma_s_col_m_offs(),
+            config.mma_s_row_n_offs(),
             MASK_SEQLEN=MASK_SEQLEN,
             MASK_CAUSAL=MASK_CAUSAL,
             MASK_LOCAL=MASK_LOCAL,
@@ -104,13 +143,12 @@ def _bwd_inner_sm80_kernel(
 
     # Compute Plog2
     rPlog2 = (
-        acc_S * config.softmax_scale_log2 - sLSE.index(q_stage).load(config.mma_col_layout)[None, :]
+        acc_S * config.softmax_scale_log2
+        - sLSE.index(q_stage).load(config.mma_s_col_layout)[None, :]
     )
 
     # Load next Q
-    gQ_next = ptrs_sched.make_q_ptrs(
-        config, m_block + 1, config.copy_row_m_offs(), config.copy_col_k_offs()
-    )
+    gQ_next = ptrs_sched.make_q_ptrs(config, m_block + 1)
     async_copy.async_load(
         sQ.index(1 - q_stage),
         gQ_next,
@@ -120,7 +158,7 @@ def _bwd_inner_sm80_kernel(
     )
 
     # Load next LSE
-    gLSE_next = ptrs_sched.make_lse_ptrs(config, m_block + 1, config.copy_row_m_offs())
+    gLSE_next = ptrs_sched.make_lse_ptrs(config, m_block + 1)
     async_copy.async_load(
         sLSE.index(1 - q_stage),
         gLSE_next,
@@ -137,8 +175,7 @@ def _bwd_inner_sm80_kernel(
     else:
         # Determine skip condition
         is_skip = softmax_sched.prob_skip(
-            rPlog2,
-            config.get_softmax_threshold_log2(m_block),
+            rPlog2, config.get_softmax_threshold_log2(m_block), PRED_SCOPE="cta"
         )
 
     # Wait for dO and dPsum
@@ -150,17 +187,19 @@ def _bwd_inner_sm80_kernel(
         rP = exp2(rPlog2)
 
         # Compute dP
-        acc_dP = gl.zeros([config.TILE_N, config.TILE_M], gl.float32, mma_layout)
+        acc_dP = gl.zeros([config.TILE_N, config.TILE_M], gl.float32, config.mma_dp_layout)
         acc_dP = gemm(
             acc=acc_dP,
             sA=sV,
             sB=sdO.permute((1, 0)),
-            lhs_layout=mma_lhs_layout,
-            rhs_layout=mma_rhs_layout,
+            lhs_layout=mma_dp_lhs_layout,
+            rhs_layout=mma_dp_rhs_layout,
         )
 
         # Compute dS
-        rdS = rP * (acc_dP - sdPsum.index(0).load(config.mma_col_layout)[None, :])
+        rdS = gl.convert_layout(rP, config.mma_dp_layout) * (
+            acc_dP - sdPsum.index(0).load(config.mma_dp_col_layout)[None, :]
+        )
         sP.store(rP.to(sQ.dtype))
         sdS.store(rdS.to(sQ.dtype))
         gl.barrier()
@@ -170,8 +209,8 @@ def _bwd_inner_sm80_kernel(
             acc=acc_dV,
             sA=sP,
             sB=sdO,
-            lhs_layout=mma_lhs_layout,
-            rhs_layout=mma_rhs_layout,
+            lhs_layout=mma_dv_lhs_layout,
+            rhs_layout=mma_dv_rhs_layout,
         )
 
         # Compute dK
@@ -179,31 +218,27 @@ def _bwd_inner_sm80_kernel(
             acc=acc_dK,
             sA=sdS,
             sB=sQ.index(q_stage),
-            lhs_layout=mma_lhs_layout,
-            rhs_layout=mma_rhs_layout,
+            lhs_layout=mma_dk_lhs_layout,
+            rhs_layout=mma_dk_rhs_layout,
         )
 
         # Compute dQ
-        acc_dQ = gl.zeros([config.TILE_K, config.TILE_M], gl.float32, mma_layout)
+        acc_dQ = gl.zeros([config.TILE_K, config.TILE_M], gl.float32, config.mma_dq_layout)
         acc_dQ = gemm(
             acc=acc_dQ,
             sA=sK.permute((1, 0)),
             sB=sdS,
-            lhs_layout=mma_lhs_layout,
-            rhs_layout=mma_rhs_layout,
+            lhs_layout=mma_dq_lhs_layout,
+            rhs_layout=mma_dq_rhs_layout,
         )
 
         # Store dQ
         # TODO: fused make_ptrs and per-address_atomic_add to avoid spilling
-        gdQaccum = ptrs_sched.make_dq_accum_ptrs(
-            config, m_block, config.mma_col_m_offs(), config.mma_row_k_offs()
-        )
+        gdQaccum = ptrs_sched.make_dq_accum_ptrs(config, m_block)
         gl.atomic_add(gdQaccum, acc_dQ, sem="relaxed")
 
     # Load next dO
-    gdO_next = ptrs_sched.make_do_ptrs(
-        config, m_block + 1, config.copy_row_m_offs(), config.copy_col_k_offs()
-    )
+    gdO_next = ptrs_sched.make_do_ptrs(config, m_block + 1)
     async_copy.async_load(
         sdO,
         gdO_next,
@@ -213,7 +248,7 @@ def _bwd_inner_sm80_kernel(
     )
 
     # Load next dPsum
-    gdPsum_next = ptrs_sched.make_dpsum_ptrs(config, m_block + 1, config.copy_row_m_offs())
+    gdPsum_next = ptrs_sched.make_dpsum_ptrs(config, m_block + 1)
     async_copy.async_load(
         sdPsum.index(0),
         gdPsum_next,
@@ -247,8 +282,8 @@ def _bwd_sm80_kernel(
     mQ,
     mK,
     mV,
-    mdO,
     mLSELog2,
+    mdO,
     mdPsum,
     mdQaccum,
     mdK,
@@ -267,11 +302,11 @@ def _bwd_sm80_kernel(
     stride_vb,
     stride_vh,
     stride_vn,
+    stride_lb,
+    stride_lh,
     stride_dob,
     stride_doh,
     stride_dom,
-    stride_lb,
-    stride_lh,
     stride_pb,
     stride_ph,
     stride_dqab,
@@ -293,10 +328,10 @@ def _bwd_sm80_kernel(
     head_dim,
     QHEAD_PER_KVHEAD: gl.constexpr,
     NUM_SPLITS: gl.constexpr,
-    IS_SPLIT_QO: gl.constexpr,
     IS_CAUSAL: gl.constexpr,
     IS_LOCAL: gl.constexpr,
     IS_SPARSE: gl.constexpr,
+    IS_SPLIT_QO: gl.constexpr,
     HAS_CU_SEQLENS_Q: gl.constexpr,
     HAS_CU_SEQLENS_K: gl.constexpr,
     HAS_SEQUSED_Q: gl.constexpr,
@@ -315,13 +350,63 @@ def _bwd_sm80_kernel(
     threads_per_row: gl.constexpr = copy_atom_k // elements_per_thread
     rows_per_warp: gl.constexpr = warp_size // threads_per_row
 
-    copy_layout: gl.constexpr = gl.BlockedLayout(
+    copy_q_layout: gl.constexpr = gl.BlockedLayout(
         size_per_thread=[1, elements_per_thread],
         threads_per_warp=[rows_per_warp, threads_per_row],
         warps_per_cta=[num_warps, 1],
         order=[1, 0],
     )
-    mma_layout: gl.constexpr = gl.NVMMADistributedLayout(
+    copy_k_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
+    copy_v_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
+    copy_do_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
+    copy_dk_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
+    copy_dv_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, elements_per_thread],
+        threads_per_warp=[rows_per_warp, threads_per_row],
+        warps_per_cta=[num_warps, 1],
+        order=[1, 0],
+    )
+    mma_s_layout: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[2, 0],
+        warps_per_cta=[num_warps // 2, 2],
+        instr_shape=[16, 8],
+    )
+    mma_dp_layout: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[2, 0],
+        warps_per_cta=[num_warps // 2, 2],
+        instr_shape=[16, 8],
+    )
+    mma_dq_layout: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[2, 0],
+        warps_per_cta=[num_warps // 2, 2],
+        instr_shape=[16, 8],
+    )
+    mma_dk_layout: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[2, 0],
+        warps_per_cta=[num_warps // 2, 2],
+        instr_shape=[16, 8],
+    )
+    mma_dv_layout: gl.constexpr = gl.NVMMADistributedLayout(
         version=[2, 0],
         warps_per_cta=[num_warps // 2, 2],
         instr_shape=[16, 8],
@@ -362,8 +447,17 @@ def _bwd_sm80_kernel(
         seqused_k=mSeqUsedK,
         seqlen_q=seqlen_q,
         seqlen_k=seqlen_k,
-        copy_layout=copy_layout,
-        mma_layout=mma_layout,
+        copy_q_layout=copy_q_layout,
+        copy_k_layout=copy_k_layout,
+        copy_v_layout=copy_v_layout,
+        copy_do_layout=copy_do_layout,
+        copy_dk_layout=copy_dk_layout,
+        copy_dv_layout=copy_dv_layout,
+        mma_s_layout=mma_s_layout,
+        mma_dp_layout=mma_dp_layout,
+        mma_dq_layout=mma_dq_layout,
+        mma_dk_layout=mma_dk_layout,
+        mma_dv_layout=mma_dv_layout,
         QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
         NUM_SPLITS=NUM_SPLITS,
         TILE_M=TILE_M,
@@ -385,8 +479,8 @@ def _bwd_sm80_kernel(
         Q=mQ,
         K=mK,
         V=mV,
-        dO=mdO,
         LSELog2=mLSELog2,
+        dO=mdO,
         dPsum=mdPsum,
         dQaccum=mdQaccum,
         dK=mdK,
@@ -400,11 +494,11 @@ def _bwd_sm80_kernel(
         stride_vb=stride_vb,
         stride_vh=stride_vh,
         stride_vn=stride_vn,
+        stride_lb=stride_lb,
+        stride_lh=stride_lh,
         stride_dob=stride_dob,
         stride_doh=stride_doh,
         stride_dom=stride_dom,
-        stride_lb=stride_lb,
-        stride_lh=stride_lh,
         stride_pb=stride_pb,
         stride_ph=stride_ph,
         stride_dqab=stride_dqab,
@@ -418,8 +512,6 @@ def _bwd_sm80_kernel(
         stride_dvh=stride_dvh,
         stride_dvn=stride_dvn,
         stride_dvs=stride_dvs,
-        HAS_CU_SEQLENS_Q=HAS_CU_SEQLENS_Q,
-        HAS_CU_SEQLENS_K=HAS_CU_SEQLENS_K,
     )
 
     # Create block scheduler
@@ -437,28 +529,16 @@ def _bwd_sm80_kernel(
 
     # Allocate shared memory
     sQ_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
-        [TILE_M, TILE_K],
-        mQ.dtype.element_ty,
+        block_shape=[TILE_M, TILE_K],
+        dtype=mQ.dtype.element_ty,
     )
     sK_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
-        [TILE_N, TILE_K],
-        mK.dtype.element_ty,
+        block_shape=[TILE_N, TILE_K],
+        dtype=mK.dtype.element_ty,
     )
     sV_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
-        [TILE_N, TILE_K],
-        mV.dtype.element_ty,
-    )
-    sdO_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
-        [TILE_M, TILE_K],
-        mdO.dtype.element_ty,
-    )
-    sP_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
-        [TILE_N, TILE_M],
-        mQ.dtype.element_ty,
-    )
-    sdS_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
-        [TILE_N, TILE_M],
-        mQ.dtype.element_ty,
+        block_shape=[TILE_N, TILE_K],
+        dtype=mV.dtype.element_ty,
     )
     sLSE_layout: gl.constexpr = gl.SwizzledSharedLayout(
         vec=1,
@@ -466,64 +546,76 @@ def _bwd_sm80_kernel(
         max_phase=1,
         order=[0],
     )
+    sdO_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
+        block_shape=[TILE_M, TILE_K],
+        dtype=mdO.dtype.element_ty,
+    )
     sdPsum_layout: gl.constexpr = gl.SwizzledSharedLayout(
         vec=1,
         per_phase=1,
         max_phase=1,
         order=[0],
     )
+    sP_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
+        block_shape=[TILE_N, TILE_M],
+        dtype=mQ.dtype.element_ty,
+    )
+    sdS_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
+        block_shape=[TILE_N, TILE_M],
+        dtype=mQ.dtype.element_ty,
+    )
     sQ = gl.allocate_shared_memory(
-        mQ.dtype.element_ty,
-        [2, TILE_M, TILE_K],
-        sQ_layout,
+        element_ty=mQ.dtype.element_ty,
+        shape=[2, TILE_M, TILE_K],
+        layout=sQ_layout,
     )
     sK = gl.allocate_shared_memory(
-        mK.dtype.element_ty,
-        [TILE_N, TILE_K],
-        sK_layout,
+        element_ty=mK.dtype.element_ty,
+        shape=[TILE_N, TILE_K],
+        layout=sK_layout,
     )
     sV = gl.allocate_shared_memory(
-        mV.dtype.element_ty,
-        [TILE_N, TILE_K],
-        sV_layout,
-    )
-    sdO = gl.allocate_shared_memory(
-        mdO.dtype.element_ty,
-        [TILE_M, TILE_K],
-        sdO_layout,
-    )
-    sP = gl.allocate_shared_memory(
-        mQ.dtype.element_ty,
-        [TILE_N, TILE_M],
-        sP_layout,
-    )
-    sdS = gl.allocate_shared_memory(
-        mQ.dtype.element_ty,
-        [TILE_N, TILE_M],
-        sdS_layout,
+        element_ty=mV.dtype.element_ty,
+        shape=[TILE_N, TILE_K],
+        layout=sV_layout,
     )
     sLSE = gl.allocate_shared_memory(
-        gl.float32,
-        [2, TILE_M],
-        sLSE_layout,
+        element_ty=gl.float32,
+        shape=[2, TILE_M],
+        layout=sLSE_layout,
+    )
+    sdO = gl.allocate_shared_memory(
+        element_ty=mdO.dtype.element_ty,
+        shape=[TILE_M, TILE_K],
+        layout=sdO_layout,
     )
     sdPsum = gl.allocate_shared_memory(
-        gl.float32,
-        [1, TILE_M],
-        sdPsum_layout,
+        element_ty=gl.float32,
+        shape=[1, TILE_M],
+        layout=sdPsum_layout,
+    )
+    sP = gl.allocate_shared_memory(
+        element_ty=mQ.dtype.element_ty,
+        shape=[TILE_N, TILE_M],
+        layout=sP_layout,
+    )
+    sdS = gl.allocate_shared_memory(
+        element_ty=mQ.dtype.element_ty,
+        shape=[TILE_N, TILE_M],
+        layout=sdS_layout,
     )
 
     # Initialize the Q stage for the asynchronous copy pipeline
     q_stage = gl.to_tensor(0)
 
     # Initialize accumulators
-    acc_dK = gl.zeros([TILE_N, TILE_K], gl.float32, mma_layout)
-    acc_dV = gl.zeros([TILE_N, TILE_K], gl.float32, mma_layout)
+    acc_dK = gl.zeros([TILE_N, TILE_K], gl.float32, config.mma_dk_layout)
+    acc_dV = gl.zeros([TILE_N, TILE_K], gl.float32, config.mma_dv_layout)
 
     # Load K
     if not EVEN_N:
-        pK = ptrs_sched.make_n_predicate(config, config.copy_row_n_offs()[:, None])
-    gK = ptrs_sched.make_k_ptrs(config, config.copy_row_n_offs(), config.copy_col_k_offs())
+        pK = ptrs_sched.make_k_predicate(config)
+    gK = ptrs_sched.make_k_ptrs(config)
     async_copy.async_load(
         sK,
         gK,
@@ -534,8 +626,8 @@ def _bwd_sm80_kernel(
 
     # Load V
     if not EVEN_N:
-        pV = ptrs_sched.make_n_predicate(config, config.copy_row_n_offs()[:, None])
-    gV = ptrs_sched.make_v_ptrs(config, config.copy_row_n_offs(), config.copy_col_k_offs())
+        pV = ptrs_sched.make_v_predicate(config)
+    gV = ptrs_sched.make_v_ptrs(config)
     async_copy.async_load(
         sV,
         gV,
@@ -552,10 +644,8 @@ def _bwd_sm80_kernel(
 
     # Load Q
     if not EVEN_M:
-        pQ = ptrs_sched.make_m_predicate(config, m_block_max, config.copy_row_m_offs()[:, None])
-    gQ = ptrs_sched.make_q_ptrs(
-        config, m_block_max, config.copy_row_m_offs(), config.copy_col_k_offs()
-    )
+        pQ = ptrs_sched.make_q_predicate(config, m_block_max)
+    gQ = ptrs_sched.make_q_ptrs(config, m_block_max)
     async_copy.async_load(
         sQ.index(q_stage),
         gQ,
@@ -566,8 +656,8 @@ def _bwd_sm80_kernel(
 
     # Load LSE
     if not EVEN_M:
-        pLSE = ptrs_sched.make_m_predicate(config, m_block_max, config.copy_row_m_offs())
-    gLSE = ptrs_sched.make_lse_ptrs(config, m_block_max, config.copy_row_m_offs())
+        pLSE = ptrs_sched.make_lse_predicate(config, m_block_max)
+    gLSE = ptrs_sched.make_lse_ptrs(config, m_block_max)
     async_copy.async_load(
         sLSE.index(q_stage),
         gLSE,
@@ -581,10 +671,8 @@ def _bwd_sm80_kernel(
 
     # Load dO
     if not EVEN_M:
-        pdO = ptrs_sched.make_m_predicate(config, m_block_max, config.copy_row_m_offs()[:, None])
-    gdO = ptrs_sched.make_do_ptrs(
-        config, m_block_max, config.copy_row_m_offs(), config.copy_col_k_offs()
-    )
+        pdO = ptrs_sched.make_do_predicate(config, m_block_max)
+    gdO = ptrs_sched.make_do_ptrs(config, m_block_max)
     async_copy.async_load(
         sdO,
         gdO,
@@ -595,8 +683,8 @@ def _bwd_sm80_kernel(
 
     # Load dPsum
     if not EVEN_M:
-        pdPsum = ptrs_sched.make_m_predicate(config, m_block_max, config.copy_row_m_offs())
-    gdPsum = ptrs_sched.make_dpsum_ptrs(config, m_block_max, config.copy_row_m_offs())
+        pdPsum = ptrs_sched.make_dpsum_predicate(config, m_block_max)
+    gdPsum = ptrs_sched.make_dpsum_ptrs(config, m_block_max)
     async_copy.async_load(
         sdPsum.index(0),
         gdPsum,
@@ -617,17 +705,16 @@ def _bwd_sm80_kernel(
         sQ,
         sK,
         sV,
+        sLSE,
         sdO,
+        sdPsum,
         sP,
         sdS,
-        sLSE,
-        sdPsum,
         acc_dK,
         acc_dV,
         m_block_max,
         m_block_max,
         q_stage,
-        mma_layout,
         IS_MASK=IS_CAUSAL or IS_LOCAL or not EVEN_M,
         MASK_SEQLEN=not EVEN_M,
         MASK_CAUSAL=IS_CAUSAL,
@@ -644,12 +731,7 @@ def _bwd_sm80_kernel(
         gl.barrier()
 
         # Load Q
-        gQ = ptrs_sched.make_q_ptrs(
-            config,
-            block_sched.m_block_min,
-            config.copy_row_m_offs(),
-            config.copy_col_k_offs(),
-        )
+        gQ = ptrs_sched.make_q_ptrs(config, block_sched.m_block_min)
         async_copy.async_load(
             sQ.index(q_stage),
             gQ,
@@ -658,7 +740,7 @@ def _bwd_sm80_kernel(
         )
 
         # Load LSE
-        gLSE = ptrs_sched.make_lse_ptrs(config, block_sched.m_block_min, config.copy_row_m_offs())
+        gLSE = ptrs_sched.make_lse_ptrs(config, block_sched.m_block_min)
         async_copy.async_load(
             sLSE.index(q_stage),
             gLSE,
@@ -670,12 +752,7 @@ def _bwd_sm80_kernel(
         async_copy.commit_group()
 
         # Load dO
-        gdO = ptrs_sched.make_do_ptrs(
-            config,
-            block_sched.m_block_min,
-            config.copy_row_m_offs(),
-            config.copy_col_k_offs(),
-        )
+        gdO = ptrs_sched.make_do_ptrs(config, block_sched.m_block_min)
         async_copy.async_load(
             sdO,
             gdO,
@@ -684,9 +761,7 @@ def _bwd_sm80_kernel(
         )
 
         # Load dPsum
-        gdPsum = ptrs_sched.make_dpsum_ptrs(
-            config, block_sched.m_block_min, config.copy_row_m_offs()
-        )
+        gdPsum = ptrs_sched.make_dpsum_ptrs(config, block_sched.m_block_min)
         async_copy.async_load(
             sdPsum.index(0),
             gdPsum,
@@ -697,8 +772,8 @@ def _bwd_sm80_kernel(
         # Commit dO and dPsum group
         async_copy.commit_group()
 
-    # Process m_blocks with causal masking
     if IS_CAUSAL or IS_LOCAL:
+        # Process m_blocks with causal masking
         for m_block in range(
             block_sched.m_block_min,
             block_sched.m_block_min_no_mask,
@@ -711,17 +786,16 @@ def _bwd_sm80_kernel(
                 sQ,
                 sK,
                 sV,
+                sLSE,
                 sdO,
+                sdPsum,
                 sP,
                 sdS,
-                sLSE,
-                sdPsum,
                 acc_dK,
                 acc_dV,
                 m_block,
                 block_sched.m_block_min_no_mask if IS_LOCAL else m_block_max,
                 q_stage,
-                mma_layout,
                 IS_MASK=True,
                 MASK_SEQLEN=False,
                 MASK_CAUSAL=IS_CAUSAL,
@@ -732,8 +806,8 @@ def _bwd_sm80_kernel(
             # Toggle the q_stage for the next iteration
             q_stage = 1 - q_stage
 
-    # Process m_blocks without masking
     if not IS_LOCAL and block_sched.m_block_min_no_mask < m_block_max:
+        # Process m_blocks without masking
         for m_block in range(
             block_sched.m_block_min_no_mask,
             m_block_max,
@@ -746,17 +820,16 @@ def _bwd_sm80_kernel(
                 sQ,
                 sK,
                 sV,
+                sLSE,
                 sdO,
+                sdPsum,
                 sP,
                 sdS,
-                sLSE,
-                sdPsum,
                 acc_dK,
                 acc_dV,
                 m_block,
                 m_block_max,
                 q_stage,
-                mma_layout,
                 IS_MASK=False,
                 MASK_SEQLEN=False,
                 MASK_CAUSAL=False,
@@ -773,12 +846,7 @@ def _bwd_sm80_kernel(
             gl.barrier()
 
             # Load Q
-            gQ = ptrs_sched.make_q_ptrs(
-                config,
-                block_sched.m_block_window_min,
-                config.copy_row_m_offs(),
-                config.copy_col_k_offs(),
-            )
+            gQ = ptrs_sched.make_q_ptrs(config, block_sched.m_block_window_min)
             async_copy.async_load(
                 sQ.index(q_stage),
                 gQ,
@@ -787,9 +855,7 @@ def _bwd_sm80_kernel(
             )
 
             # Load LSE
-            gLSE = ptrs_sched.make_lse_ptrs(
-                config, block_sched.m_block_window_min, config.copy_row_m_offs()
-            )
+            gLSE = ptrs_sched.make_lse_ptrs(config, block_sched.m_block_window_min)
             async_copy.async_load(
                 sLSE.index(q_stage),
                 gLSE,
@@ -801,12 +867,7 @@ def _bwd_sm80_kernel(
             async_copy.commit_group()
 
             # Load dO
-            gdO = ptrs_sched.make_do_ptrs(
-                config,
-                block_sched.m_block_window_min,
-                config.copy_row_m_offs(),
-                config.copy_col_k_offs(),
-            )
+            gdO = ptrs_sched.make_do_ptrs(config, block_sched.m_block_window_min)
             async_copy.async_load(
                 sdO,
                 gdO,
@@ -815,9 +876,7 @@ def _bwd_sm80_kernel(
             )
 
             # Load dPsum
-            gdPsum = ptrs_sched.make_dpsum_ptrs(
-                config, block_sched.m_block_window_min, config.copy_row_m_offs()
-            )
+            gdPsum = ptrs_sched.make_dpsum_ptrs(config, block_sched.m_block_window_min)
             async_copy.async_load(
                 sdPsum.index(0),
                 gdPsum,
@@ -842,17 +901,16 @@ def _bwd_sm80_kernel(
                     sQ,
                     sK,
                     sV,
+                    sLSE,
                     sdO,
+                    sdPsum,
                     sP,
                     sdS,
-                    sLSE,
-                    sdPsum,
                     acc_dK,
                     acc_dV,
                     m_block,
                     block_sched.m_block_window_max,
                     q_stage,
-                    mma_layout,
                     IS_MASK=True,
                     MASK_SEQLEN=False,
                     MASK_CAUSAL=False,
@@ -877,17 +935,16 @@ def _bwd_sm80_kernel(
                     sQ,
                     sK,
                     sV,
+                    sLSE,
                     sdO,
+                    sdPsum,
                     sP,
                     sdS,
-                    sLSE,
-                    sdPsum,
                     acc_dK,
                     acc_dV,
                     m_block,
                     block_sched.m_block_window_max,
                     q_stage,
-                    mma_layout,
                     IS_MASK=False,
                     MASK_SEQLEN=False,
                     MASK_CAUSAL=False,
@@ -912,17 +969,16 @@ def _bwd_sm80_kernel(
                     sQ,
                     sK,
                     sV,
+                    sLSE,
                     sdO,
+                    sdPsum,
                     sP,
                     sdS,
-                    sLSE,
-                    sdPsum,
                     acc_dK,
                     acc_dV,
                     m_block,
                     block_sched.m_block_window_max,
                     q_stage,
-                    mma_layout,
                     IS_MASK=True,
                     MASK_SEQLEN=False,
                     MASK_CAUSAL=False,
@@ -933,18 +989,12 @@ def _bwd_sm80_kernel(
                 # Toggle the q_stage for the next iteration
                 q_stage = 1 - q_stage
 
-        # Process m_blocks with local sink masking
         if block_sched.m_block_sink_min < block_sched.m_block_sink_max:
             # Synchronize to ensure all previous shared-memory reads are complete
             gl.barrier()
 
             # Load Q
-            gQ = ptrs_sched.make_q_ptrs(
-                config,
-                block_sched.m_block_sink_min,
-                config.copy_row_m_offs(),
-                config.copy_col_k_offs(),
-            )
+            gQ = ptrs_sched.make_q_ptrs(config, block_sched.m_block_sink_min)
             async_copy.async_load(
                 sQ.index(q_stage),
                 gQ,
@@ -953,9 +1003,7 @@ def _bwd_sm80_kernel(
             )
 
             # Load LSE
-            gLSE = ptrs_sched.make_lse_ptrs(
-                config, block_sched.m_block_sink_min, config.copy_row_m_offs()
-            )
+            gLSE = ptrs_sched.make_lse_ptrs(config, block_sched.m_block_sink_min)
             async_copy.async_load(
                 sLSE.index(q_stage),
                 gLSE,
@@ -967,12 +1015,7 @@ def _bwd_sm80_kernel(
             async_copy.commit_group()
 
             # Load dO
-            gdO = ptrs_sched.make_do_ptrs(
-                config,
-                block_sched.m_block_sink_min,
-                config.copy_row_m_offs(),
-                config.copy_col_k_offs(),
-            )
+            gdO = ptrs_sched.make_do_ptrs(config, block_sched.m_block_sink_min)
             async_copy.async_load(
                 sdO,
                 gdO,
@@ -981,9 +1024,7 @@ def _bwd_sm80_kernel(
             )
 
             # Load dPsum
-            gdPsum = ptrs_sched.make_dpsum_ptrs(
-                config, block_sched.m_block_sink_min, config.copy_row_m_offs()
-            )
+            gdPsum = ptrs_sched.make_dpsum_ptrs(config, block_sched.m_block_sink_min)
             async_copy.async_load(
                 sdPsum.index(0),
                 gdPsum,
@@ -994,6 +1035,7 @@ def _bwd_sm80_kernel(
             # Commit dO and dPsum group
             async_copy.commit_group()
 
+            # Process m_blocks with pefix-sink masking
             for m_block in range(
                 block_sched.m_block_sink_min,
                 block_sched.m_block_sink_max,
@@ -1006,17 +1048,16 @@ def _bwd_sm80_kernel(
                     sQ,
                     sK,
                     sV,
+                    sLSE,
                     sdO,
+                    sdPsum,
                     sP,
                     sdS,
-                    sLSE,
-                    sdPsum,
                     acc_dK,
                     acc_dV,
                     m_block,
                     block_sched.m_block_sink_max,
                     q_stage,
-                    mma_layout,
                     IS_MASK=True,
                     MASK_SEQLEN=False,
                     MASK_CAUSAL=False,
@@ -1028,7 +1069,7 @@ def _bwd_sm80_kernel(
                 q_stage = 1 - q_stage
 
     # Store dV
-    gdV = ptrs_sched.make_dv_ptrs(config, config.mma_row_n_offs(), config.mma_col_k_offs())
+    gdV = ptrs_sched.make_dv_ptrs(config)
     if QHEAD_PER_KVHEAD > 1:
         gl.atomic_add(gdV, acc_dV, sem="relaxed")
     else:
@@ -1038,7 +1079,7 @@ def _bwd_sm80_kernel(
     acc_dK = acc_dK * softmax_scale
 
     # Store dK
-    gdK = ptrs_sched.make_dk_ptrs(config, config.mma_row_n_offs(), config.mma_col_k_offs())
+    gdK = ptrs_sched.make_dk_ptrs(config)
     if QHEAD_PER_KVHEAD > 1:
         gl.atomic_add(gdK, acc_dK, sem="relaxed")
     else:
@@ -1053,12 +1094,12 @@ def _flash_attn_backward_sm80(
     lse: torch.Tensor,
     dout: torch.Tensor,
     is_causal: bool = False,
-    softmax_scale: float = None,
-    window_sizes: Optional[torch.Tensor] = None,
-    softmax_threshold: Optional[float] = None,
     is_local: bool = False,
     is_sparse: bool = False,
     is_split_qo: bool = False,
+    softmax_scale: Optional[float] = None,
+    window_sizes: Optional[torch.Tensor] = None,
+    softmax_threshold: Optional[float] = None,
     num_splits: Optional[int] = None,
     seqused_k: Optional[torch.Tensor] = None,
     dq: Optional[torch.Tensor] = None,
@@ -1074,7 +1115,6 @@ def _flash_attn_backward_sm80(
     batch_size, seqlen_q, num_heads_q, head_dim = q.shape
     _, seqlen_k, num_heads_kv, _ = k.shape
     softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / (head_dim**0.5)
-    softmax_threshold = softmax_threshold if softmax_threshold is not None else 1.0
     qhead_per_kvhead = num_heads_q // num_heads_kv
     if is_local and window_sizes is None:
         window_sizes = window_sizes_heuristic(seqlen_k, num_heads_kv, device)
@@ -1088,8 +1128,8 @@ def _flash_attn_backward_sm80(
             k=k,
             v=v,
             out=out,
-            dout=dout,
             lse=lse,
+            dout=dout,
             window_sizes=window_sizes,
             seqused_k=seqused_k,
             num_heads_q=num_heads_q,
@@ -1099,9 +1139,9 @@ def _flash_attn_backward_sm80(
         )
 
     # Setup launch configuration
-    TILE_M = tile_m if tile_m is not None else 64
     TILE_N = tile_n if tile_n is not None else 128
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
+    TILE_M = tile_m if tile_m is not None else 64
     num_warps = num_threads // 32 if num_threads is not None else 8
     if is_split_qo and num_splits is None:
         num_splits = num_splits_heuristic(
@@ -1159,7 +1199,6 @@ def _flash_attn_backward_sm80(
         lse=lse,
         lse_log2=lse_log2,
         dq_accum=dq_accum,
-        head_dim=head_dim,
         padded_tile_m=TILE_M,
     )
 
@@ -1176,8 +1215,8 @@ def _flash_attn_backward_sm80(
         q,
         k,
         v,
-        dout,
         lse_log2,
+        dout,
         dpsum,
         dq_accum,
         dk_accum,
@@ -1196,11 +1235,11 @@ def _flash_attn_backward_sm80(
         v.stride(-4),
         v.stride(-2),
         v.stride(-3),
+        lse_log2.stride(-3),
+        lse_log2.stride(-2),
         dout.stride(-4),
         dout.stride(-2),
         dout.stride(-3),
-        lse_log2.stride(-3),
-        lse_log2.stride(-2),
         dpsum.stride(-3),
         dpsum.stride(-2),
         dq_accum.stride(-4),
@@ -1222,10 +1261,10 @@ def _flash_attn_backward_sm80(
         head_dim,
         QHEAD_PER_KVHEAD=qhead_per_kvhead,
         NUM_SPLITS=num_splits,
-        IS_SPLIT_QO=is_split_qo,
         IS_CAUSAL=is_causal,
         IS_LOCAL=is_local,
         IS_SPARSE=is_sparse,
+        IS_SPLIT_QO=is_split_qo,
         HAS_CU_SEQLENS_Q=False,
         HAS_CU_SEQLENS_K=False,
         HAS_SEQUSED_Q=False,
@@ -1242,7 +1281,6 @@ def _flash_attn_backward_sm80(
         dq_accum=dq_accum,
         dq=dq,
         scale=softmax_scale,
-        head_dim=head_dim,
         padded_tile_m=TILE_M,
     )
 
@@ -1272,12 +1310,12 @@ def _flash_attn_varlen_backward_sm80(
     max_seqlen_q: Optional[int] = None,
     max_seqlen_k: Optional[int] = None,
     is_causal: bool = False,
-    softmax_scale: float = None,
-    window_sizes: Optional[torch.Tensor] = None,
-    softmax_threshold: Optional[float] = None,
     is_local: bool = False,
     is_sparse: bool = False,
     is_split_qo: bool = False,
+    softmax_scale: Optional[float] = None,
+    window_sizes: Optional[torch.Tensor] = None,
+    softmax_threshold: Optional[float] = None,
     num_splits: Optional[int] = None,
     seqused_q: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
@@ -1297,7 +1335,6 @@ def _flash_attn_varlen_backward_sm80(
     seqlen_q = max_seqlen_q
     seqlen_k = max_seqlen_k
     softmax_scale = softmax_scale if softmax_scale is not None else 1.0 / (head_dim**0.5)
-    softmax_threshold = softmax_threshold if softmax_threshold is not None else 1.0
     qhead_per_kvhead = num_heads_q // num_heads_kv
     if is_local and window_sizes is None:
         window_sizes = window_sizes_heuristic(seqlen_k, num_heads_kv, device)
@@ -1311,8 +1348,8 @@ def _flash_attn_varlen_backward_sm80(
             k=k,
             v=v,
             out=out,
-            dout=dout,
             lse=lse,
+            dout=dout,
             window_sizes=window_sizes,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
@@ -1325,9 +1362,9 @@ def _flash_attn_varlen_backward_sm80(
         )
 
     # Setup launch configuration
-    TILE_M = tile_m if tile_m is not None else 64
     TILE_N = tile_n if tile_n is not None else 128
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
+    TILE_M = tile_m if tile_m is not None else 64
     num_warps = num_threads // 32 if num_threads is not None else 8
     if is_split_qo and num_splits is None:
         num_splits = num_splits_heuristic(
@@ -1385,7 +1422,6 @@ def _flash_attn_varlen_backward_sm80(
         lse=lse,
         lse_log2=lse_log2,
         dq_accum=dq_accum,
-        head_dim=head_dim,
         cu_seqlens_q=cu_seqlens_q,
         seqused_q=seqused_q,
         max_seqlen_q=max_seqlen_q,
@@ -1405,8 +1441,8 @@ def _flash_attn_varlen_backward_sm80(
         q,
         k,
         v,
-        dout,
         lse_log2,
+        dout,
         dpsum,
         dq_accum,
         dk_accum,
@@ -1426,10 +1462,10 @@ def _flash_attn_varlen_backward_sm80(
         v.stride(-2),
         v.stride(-3),
         0,
+        lse_log2.stride(-2),
+        0,
         dout.stride(-2),
         dout.stride(-3),
-        0,
-        lse_log2.stride(-2),
         0,
         dpsum.stride(-2),
         0,
@@ -1451,10 +1487,10 @@ def _flash_attn_varlen_backward_sm80(
         head_dim,
         QHEAD_PER_KVHEAD=qhead_per_kvhead,
         NUM_SPLITS=num_splits,
-        IS_SPLIT_QO=is_split_qo,
         IS_CAUSAL=is_causal,
         IS_LOCAL=is_local,
         IS_SPARSE=is_sparse,
+        IS_SPLIT_QO=is_split_qo,
         HAS_CU_SEQLENS_Q=True,
         HAS_CU_SEQLENS_K=True,
         HAS_SEQUSED_Q=seqused_q is not None,
@@ -1471,7 +1507,6 @@ def _flash_attn_varlen_backward_sm80(
         dq_accum=dq_accum,
         dq=dq,
         scale=softmax_scale,
-        head_dim=head_dim,
         cu_seqlens_q=cu_seqlens_q,
         seqused_q=seqused_q,
         max_seqlen_q=max_seqlen_q,
