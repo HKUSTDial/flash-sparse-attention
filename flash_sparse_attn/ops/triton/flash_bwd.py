@@ -304,9 +304,7 @@ def _bwd_kernel(
 
     if IS_CAUSAL or IS_LOCAL:
         # Process m_blocks with causal masking
-        m_block_mask_max = (
-            block_sched.m_block_max if IS_LOCAL else block_sched.m_block_min_no_mask
-        )
+        m_block_mask_max = block_sched.m_block_max if IS_LOCAL else block_sched.m_block_min_no_mask
         for m_block in tl.range(block_sched.m_block_min, m_block_mask_max):
             q, lse, acc_dk, acc_dv = _bwd_inner_dense_kernel(
                 config=config,
