@@ -1027,24 +1027,41 @@ def _bwd_consumer_sm90_kernel(
             iter += 1
 
     # Store dK and dV
-    if config.HAS_CU_SEQLENS_K:
-        dk_coords = [
-            config.split_idx,
-            config.head_kv_idx,
-            config.padded_offset_k + config.n_block * config.TILE_N,
-            0,
-        ]
+    if config.IS_SPLIT_QO:
+        if config.HAS_CU_SEQLENS_K:
+            dk_coords = [
+                config.split_idx,
+                config.head_kv_idx,
+                config.padded_offset_k + config.n_block * config.TILE_N,
+                0,
+            ]
+        else:
+            dk_coords = [
+                config.split_idx,
+                config.batch_idx,
+                config.head_kv_idx,
+                config.n_block * config.TILE_N,
+                0,
+            ]
     else:
-        dk_coords = [
-            config.split_idx,
-            config.batch_idx,
-            config.head_kv_idx,
-            config.n_block * config.TILE_N,
-            0,
-        ]
+        if config.HAS_CU_SEQLENS_K:
+            dk_coords = [
+                0x40000000,
+                config.offset_k + config.actual_seqlen_k,
+                0x40000000 - config.actual_seqlen_k + config.n_block * config.TILE_N,
+                config.head_kv_idx,
+                0,
+            ]
+        else:
+            dk_coords = [
+                config.batch_idx,
+                config.n_block * config.TILE_N,
+                config.head_kv_idx,
+                0,
+            ]
     tma.store_wait(0, read_only=False)
     gl.barrier()
-    sdV.store(acc_dV)
+    sdV.store(acc_dV.to(sdV.dtype))
     fence_async_shared()
     gl.barrier()
     if config.QHEAD_PER_KVHEAD > 1:
@@ -1053,7 +1070,7 @@ def _bwd_consumer_sm90_kernel(
         tma.async_store(desc_dV, dk_coords, sdV.reshape(desc_dV.block_shape))
     tma.store_wait(0)
     gl.barrier()
-    sdK.store(acc_dK * config.softmax_scale)
+    sdK.store((acc_dK * config.softmax_scale).to(sdK.dtype))
     fence_async_shared()
     gl.barrier()
     if config.QHEAD_PER_KVHEAD > 1:
@@ -1247,11 +1264,11 @@ def _bwd_sm90_kernel(
     )
     sdK_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
         block_shape=[config.TILE_N, config.TILE_K],
-        dtype=gl.float32,
+        dtype=desc_dK.block_type.element_ty,
     )
     sdV_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
         block_shape=[config.TILE_N, config.TILE_K],
-        dtype=gl.float32,
+        dtype=desc_dV.block_type.element_ty,
     )
     sQ = gl.allocate_shared_memory(
         element_ty=desc_Q.block_type.element_ty,
@@ -1294,12 +1311,12 @@ def _bwd_sm90_kernel(
         layout=sdQ_layout,
     )
     sdK = sdQ.reinterpret(
-        dtype=gl.float32,
+        dtype=desc_dK.block_type.element_ty,
         shape=[TILE_N, TILE_K],
         layout=sdK_layout,
     )
     sdV = sdQ.reinterpret(
-        dtype=gl.float32,
+        dtype=desc_dV.block_type.element_ty,
         shape=[TILE_N, TILE_K],
         layout=sdV_layout,
     )
@@ -1522,8 +1539,8 @@ def _flash_attn_backward_sm90(
     seqlen_q_rounded = (seqlen_q + TILE_M - 1) // TILE_M * TILE_M
     seqlen_k_rounded = (seqlen_k + TILE_N - 1) // TILE_N * TILE_N
     dq = dq if dq is not None else torch.empty_like(q, dtype=dout.dtype)
-    dk = dk if dk is not None else torch.empty_like(k, dtype=dout.dtype)
-    dv = dv if dv is not None else torch.empty_like(v, dtype=dout.dtype)
+    dk = dk if dk is not None else torch.zeros_like(k, dtype=dout.dtype)
+    dv = dv if dv is not None else torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (batch_size, num_heads_q, seqlen_q_rounded),
         dtype=torch.float32,
@@ -1539,16 +1556,17 @@ def _flash_attn_backward_sm90(
         dtype=torch.float32,
         device=q.device,
     )
-    dk_accum = torch.zeros(
-        (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    dv_accum = torch.zeros(
-        (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
+    if is_split_qo:
+        dk_partial = torch.zeros(
+            (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        dv_partial = torch.zeros(
+            (num_splits, batch_size, num_heads_kv, seqlen_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
 
     # Preprocess
     _flash_attn_bwd_preprocess(
@@ -1565,7 +1583,14 @@ def _flash_attn_backward_sm90(
     q_dtype = gl.bfloat16 if q.dtype == torch.bfloat16 else gl.float16
     k_dtype = gl.bfloat16 if k.dtype == torch.bfloat16 else gl.float16
     v_dtype = gl.bfloat16 if v.dtype == torch.bfloat16 else gl.float16
-    do_dtype = gl.bfloat16 if v.dtype == torch.bfloat16 else gl.float16
+    do_dtype = gl.bfloat16 if dout.dtype == torch.bfloat16 else gl.float16
+    dq_dtype = gl.float32
+    dk_dtype = (
+        gl.float32 if is_split_qo else (gl.bfloat16 if dk.dtype == torch.bfloat16 else gl.float16)
+    )
+    dv_dtype = (
+        gl.float32 if is_split_qo else (gl.bfloat16 if dv.dtype == torch.bfloat16 else gl.float16)
+    )
     q_block_shape = [1, TILE_M, 1, TILE_K]
     k_block_shape = [1, TILE_N, 1, TILE_K]
     v_block_shape = [1, TILE_N, 1, TILE_K]
@@ -1573,17 +1598,17 @@ def _flash_attn_backward_sm90(
     do_block_shape = [1, TILE_M, 1, TILE_K]
     dpsum_block_shape = [1, 1, TILE_M]
     dq_block_shape = [1, 1, TILE_M, TILE_K]
-    dk_block_shape = [1, 1, 1, TILE_N, TILE_K]
-    dv_block_shape = [1, 1, 1, TILE_N, TILE_K]
+    dk_block_shape = [1, TILE_N, 1, TILE_K] if not is_split_qo else [1, 1, 1, TILE_N, TILE_K]
+    dv_block_shape = [1, TILE_N, 1, TILE_K] if not is_split_qo else [1, 1, 1, TILE_N, TILE_K]
     q_layout = gl.NVMMASharedLayout.get_default_for(q_block_shape, q_dtype)
     k_layout = gl.NVMMASharedLayout.get_default_for(k_block_shape, k_dtype)
     v_layout = gl.NVMMASharedLayout.get_default_for(v_block_shape, v_dtype)
     lse_layout = gl.NVMMASharedLayout(0, 32, rank=3)
     do_layout = gl.NVMMASharedLayout.get_default_for(do_block_shape, do_dtype)
     dpsum_layout = gl.NVMMASharedLayout(0, 32, rank=3)
-    dq_layout = gl.NVMMASharedLayout.get_default_for(dq_block_shape, gl.float32)
-    dk_layout = gl.NVMMASharedLayout.get_default_for(dk_block_shape, gl.float32)
-    dv_layout = gl.NVMMASharedLayout.get_default_for(dv_block_shape, gl.float32)
+    dq_layout = gl.NVMMASharedLayout.get_default_for(dq_block_shape, dq_dtype)
+    dk_layout = gl.NVMMASharedLayout.get_default_for(dk_block_shape, dk_dtype)
+    dv_layout = gl.NVMMASharedLayout.get_default_for(dv_block_shape, dv_dtype)
     desc_q = TensorDescriptor.from_tensor(q, q_block_shape, q_layout)
     desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
     desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
@@ -1591,8 +1616,12 @@ def _flash_attn_backward_sm90(
     desc_do = TensorDescriptor.from_tensor(dout, do_block_shape, do_layout)
     desc_dpsum = TensorDescriptor.from_tensor(dpsum, dpsum_block_shape, dpsum_layout)
     desc_dq = TensorDescriptor.from_tensor(dq_accum, dq_block_shape, dq_layout)
-    desc_dk = TensorDescriptor.from_tensor(dk_accum, dk_block_shape, dk_layout)
-    desc_dv = TensorDescriptor.from_tensor(dv_accum, dv_block_shape, dv_layout)
+    desc_dk = TensorDescriptor.from_tensor(
+        dk if not is_split_qo else dk_partial, dk_block_shape, dk_layout
+    )
+    desc_dv = TensorDescriptor.from_tensor(
+        dv if not is_split_qo else dv_partial, dv_block_shape, dv_layout
+    )
     triton.set_allocator(alloc_fn)
 
     # Get the grid for the kernel launch
@@ -1651,16 +1680,17 @@ def _flash_attn_backward_sm90(
         padded_tile_m=TILE_M,
     )
 
-    # Combine partial dK and dV
-    _flash_attn_bwd_combine(
-        dk_partial=dk_accum,
-        dv_partial=dv_accum,
-        dk=dk,
-        dv=dv,
-        seqused_k=seqused_k,
-        padded_tile_n=TILE_N,
-        skip_checks=True,
-    )
+    if is_split_qo:
+        # Combine partial dK and dV
+        _flash_attn_bwd_combine(
+            dk_partial=dk_partial,
+            dv_partial=dv_partial,
+            dk=dk,
+            dv=dv,
+            seqused_k=seqused_k,
+            padded_tile_n=TILE_N,
+            skip_checks=True,
+        )
 
     return dq, dk, dv
 
@@ -1754,8 +1784,8 @@ def _flash_attn_varlen_backward_sm90(
     total_q_rounded = (total_q + batch_size * TILE_M - 1) // TILE_M * TILE_M
     total_k_rounded = (total_k + batch_size * TILE_N - 1) // TILE_N * TILE_N
     dq = dq if dq is not None else torch.empty_like(q, dtype=dout.dtype)
-    dk = dk if dk is not None else torch.empty_like(k, dtype=dout.dtype)
-    dv = dv if dv is not None else torch.empty_like(v, dtype=dout.dtype)
+    dk = dk if dk is not None else torch.zeros_like(k, dtype=dout.dtype)
+    dv = dv if dv is not None else torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (num_heads_q, total_q_rounded),
         dtype=torch.float32,
@@ -1771,16 +1801,17 @@ def _flash_attn_varlen_backward_sm90(
         dtype=torch.float32,
         device=q.device,
     )
-    dk_accum = torch.zeros(
-        (num_splits, num_heads_kv, total_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    dv_accum = torch.zeros(
-        (num_splits, num_heads_kv, total_k_rounded, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
+    if is_split_qo:
+        dk_partial = torch.zeros(
+            (num_splits, num_heads_kv, total_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        dv_partial = torch.zeros(
+            (num_splits, num_heads_kv, total_k_rounded, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
 
     # Preprocess
     _flash_attn_bwd_preprocess(
@@ -1808,7 +1839,14 @@ def _flash_attn_varlen_backward_sm90(
     q_dtype = gl.bfloat16 if q.dtype == torch.bfloat16 else gl.float16
     k_dtype = gl.bfloat16 if k.dtype == torch.bfloat16 else gl.float16
     v_dtype = gl.bfloat16 if v.dtype == torch.bfloat16 else gl.float16
-    do_dtype = gl.bfloat16 if v.dtype == torch.bfloat16 else gl.float16
+    do_dtype = gl.bfloat16 if dout.dtype == torch.bfloat16 else gl.float16
+    dq_dtype = gl.float32
+    dk_dtype = (
+        gl.float32 if is_split_qo else (gl.bfloat16 if dk.dtype == torch.bfloat16 else gl.float16)
+    )
+    dv_dtype = (
+        gl.float32 if is_split_qo else (gl.bfloat16 if dv.dtype == torch.bfloat16 else gl.float16)
+    )
     q_block_shape = [TILE_M, 1, TILE_K]
     k_block_shape = [TILE_N, 1, TILE_K]
     v_block_shape = [TILE_N, 1, TILE_K]
@@ -1816,17 +1854,17 @@ def _flash_attn_varlen_backward_sm90(
     do_block_shape = [TILE_M, 1, TILE_K]
     dpsum_block_shape = [1, TILE_M]
     dq_block_shape = [1, TILE_M, TILE_K]
-    dk_block_shape = [1, 1, TILE_N, TILE_K]
-    dv_block_shape = [1, 1, TILE_N, TILE_K]
+    dk_block_shape = [1, 1, TILE_N, 1, TILE_K] if not is_split_qo else [1, 1, TILE_N, TILE_K]
+    dv_block_shape = [1, 1, TILE_N, 1, TILE_K] if not is_split_qo else [1, 1, TILE_N, TILE_K]
     q_layout = gl.NVMMASharedLayout.get_default_for(q_block_shape, q_dtype)
     k_layout = gl.NVMMASharedLayout.get_default_for(k_block_shape, k_dtype)
     v_layout = gl.NVMMASharedLayout.get_default_for(v_block_shape, v_dtype)
     lse_layout = gl.NVMMASharedLayout(0, 32, rank=2)
     do_layout = gl.NVMMASharedLayout.get_default_for(do_block_shape, do_dtype)
     dpsum_layout = gl.NVMMASharedLayout(0, 32, rank=2)
-    dq_layout = gl.NVMMASharedLayout.get_default_for(dq_block_shape, gl.float32)
-    dk_layout = gl.NVMMASharedLayout.get_default_for(dk_block_shape, gl.float32)
-    dv_layout = gl.NVMMASharedLayout.get_default_for(dv_block_shape, gl.float32)
+    dq_layout = gl.NVMMASharedLayout.get_default_for(dq_block_shape, dq_dtype)
+    dk_layout = gl.NVMMASharedLayout.get_default_for(dk_block_shape, dk_dtype)
+    dv_layout = gl.NVMMASharedLayout.get_default_for(dv_block_shape, dv_dtype)
     desc_q = TensorDescriptor.from_tensor(q, q_block_shape, q_layout)
     desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
     desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
@@ -1834,8 +1872,28 @@ def _flash_attn_varlen_backward_sm90(
     desc_do = TensorDescriptor.from_tensor(dout, do_block_shape, do_layout)
     desc_dpsum = TensorDescriptor.from_tensor(dpsum, dpsum_block_shape, dpsum_layout)
     desc_dq = TensorDescriptor.from_tensor(dq_accum, dq_block_shape, dq_layout)
-    desc_dk = TensorDescriptor.from_tensor(dk_accum, dk_block_shape, dk_layout)
-    desc_dv = TensorDescriptor.from_tensor(dv_accum, dv_block_shape, dv_layout)
+    if is_split_qo:
+        desc_dk = TensorDescriptor.from_tensor(dk_partial, dk_block_shape, dk_layout)
+        desc_dv = TensorDescriptor.from_tensor(dv_partial, dv_block_shape, dv_layout)
+    else:
+        desc_dk = TensorDescriptor(
+            dk,
+            [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+            [2**34 - dk.stride(0), dk.stride(0), *dk.stride()],
+            dk_block_shape,
+            dk_layout,
+        )
+        desc_dv = TensorDescriptor(
+            dv,
+            [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+            [2**34 - dv.stride(0), dv.stride(0), *dv.stride()],
+            dv_block_shape,
+            dv_layout,
+        )
+        # TODO: move ragged virtual dimensions overstate the compact varlen allocation to TensorDescriptor
+        # https://github.com/triton-lang/triton/issues/13001
+        desc_dk.allow_small_alloc = True
+        desc_dv.allow_small_alloc = True
     triton.set_allocator(alloc_fn)
 
     # Launch the kernel
@@ -1889,17 +1947,18 @@ def _flash_attn_varlen_backward_sm90(
         padded_tile_m=TILE_M,
     )
 
-    # Combine partial dK and dV
-    _flash_attn_bwd_combine(
-        dk_partial=dk_accum,
-        dv_partial=dv_accum,
-        dk=dk,
-        dv=dv,
-        cu_seqlens_k=cu_seqlens_k,
-        seqused_k=seqused_k,
-        max_seqlen_k=max_seqlen_k,
-        padded_tile_n=TILE_N,
-        skip_checks=True,
-    )
+    if is_split_qo:
+        # Combine partial dK and dV
+        _flash_attn_bwd_combine(
+            dk_partial=dk_partial,
+            dv_partial=dv_partial,
+            dk=dk,
+            dv=dv,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            padded_tile_n=TILE_N,
+            skip_checks=True,
+        )
 
     return dq, dk, dv
