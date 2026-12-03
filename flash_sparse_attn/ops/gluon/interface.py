@@ -55,8 +55,9 @@ class FlashAttnFunc(torch.autograd.Function):
         else:
             flash_attn_forward_interface = _flash_attn_forward_sm80
 
-        # Set is_causal to False if sequence length is 1 to avoid unnecessary masking overhead
+        # Set decoding mode if sequence length is 1
         is_causal = False if query.shape[1] == 1 else is_causal
+        pack_gqa = True if query.shape[1] == 1 else pack_gqa
 
         out, lse = flash_attn_forward_interface(
             query,
@@ -169,8 +170,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         else:
             flash_attn_forward_interface = _flash_attn_varlen_forward_sm80
 
-        # Set is_causal to False if sequence length is 1 to avoid unnecessary masking overhead
+        # Set decoding mode if sequence length is 1
         is_causal = False if max_seqlen_q == 1 else is_causal
+        pack_gqa = True if max_seqlen_q == 1 else pack_gqa
 
         out, lse = flash_attn_forward_interface(
             query,
