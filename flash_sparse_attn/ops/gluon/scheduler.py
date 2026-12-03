@@ -2197,10 +2197,10 @@ class AttnFwdPointerScheduler:
                 head_idx=config.head_idx,
                 stride_head=self.stride_oh,
                 stride_seq=self.stride_om,
-                offs_m=config.copy_q_row_m_offs()
+                offs_m=config.copy_o_row_m_offs()
                 if not config.IS_SPLIT_KV
                 else config.mma_o_row_m_offs(),
-                offs_k=config.copy_q_col_k_offs()
+                offs_k=config.copy_o_col_k_offs()
                 if not config.IS_SPLIT_KV
                 else config.mma_o_col_k_offs(),
                 TILE_K=config.TILE_K,
@@ -2211,10 +2211,10 @@ class AttnFwdPointerScheduler:
             base_ptr=self.out_base_ptr,
             mn_block=config.m_block,
             stride_seq=self.stride_om,
-            offs_mn=config.copy_q_row_m_offs()
+            offs_mn=config.copy_o_row_m_offs()
             if not config.IS_SPLIT_KV
             else config.mma_o_row_m_offs(),
-            offs_k=config.copy_q_col_k_offs()
+            offs_k=config.copy_o_col_k_offs()
             if not config.IS_SPLIT_KV
             else config.mma_o_col_k_offs(),
             TILE_K=config.TILE_K,
@@ -2334,7 +2334,7 @@ class AttnFwdPointerScheduler:
         return make_seqlen_predicate(
             mn_block=config.m_block,
             actual_seqlen=config.actual_seqlen_q,
-            offs_mn=config.copy_q_row_m_offs()[:, None]
+            offs_mn=config.copy_o_row_m_offs()[:, None]
             if not config.IS_SPLIT_KV
             else config.mma_o_row_m_offs()[:, None],
             TILE_MN=config.TILE_M,
