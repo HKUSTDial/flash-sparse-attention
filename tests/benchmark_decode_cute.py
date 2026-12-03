@@ -46,9 +46,7 @@ def is_cuda_graph_available() -> bool:
     )
 
 
-def _capture_cuda_graph(
-    fn: Callable[[], object], capture_warmup: int = 3
-) -> Callable[[], object]:
+def _capture_cuda_graph(fn: Callable[[], object], capture_warmup: int = 3) -> Callable[[], object]:
     current_stream = torch.cuda.current_stream()
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(current_stream)
@@ -418,9 +416,7 @@ def main() -> None:
     )
 
     results: List[DecCuteBenchmarkResult] = []
-    print(
-        f"Running {len(configs)} decode (CuTe) benchmark configurations on {device_name}..."
-    )
+    print(f"Running {len(configs)} decode (CuTe) benchmark configurations on {device_name}...")
     print(f"Benchmark mode: {benchmark_mode}")
     for cfg in tqdm(configs, desc="Benchmarking decode (CuTe)"):
         results.append(run_benchmark(cfg, benchmark_mode=benchmark_mode))

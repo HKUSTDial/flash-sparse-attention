@@ -57,9 +57,7 @@ def benchmark_fa_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional
         return None
 
 
-def benchmark_cudnn_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cudnn_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -80,9 +78,7 @@ def benchmark_cudnn_forward(
         return None
 
 
-def benchmark_cute_base_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_base_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -108,9 +104,7 @@ def benchmark_cute_base_forward(
         return None
 
 
-def benchmark_cute_causal_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_causal_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -136,9 +130,7 @@ def benchmark_cute_causal_forward(
         return None
 
 
-def benchmark_cute_window_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_window_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -167,9 +159,7 @@ def benchmark_cute_window_forward(
         return None
 
 
-def benchmark_cute_threshold_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_threshold_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -196,9 +186,7 @@ def benchmark_cute_threshold_forward(
         return None
 
 
-def benchmark_cute_split_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_split_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -225,9 +213,7 @@ def benchmark_cute_split_forward(
         return None
 
 
-def benchmark_cute_all_forward(
-    cfg: BenchmarkConfig, device: str = "cuda"
-) -> Optional[float]:
+def benchmark_cute_all_forward(cfg: BenchmarkConfig, device: str = "cuda") -> Optional[float]:
     q, k, v = generate_inputs(
         cfg,
         input_source="synthetic_llm",
@@ -368,9 +354,7 @@ def main() -> None:
     )
 
     results: List[FwdCuteBenchmarkResult] = []
-    print(
-        f"Running {len(configs)} forward (CuTe) benchmark configurations on {device_name}..."
-    )
+    print(f"Running {len(configs)} forward (CuTe) benchmark configurations on {device_name}...")
     for cfg in tqdm(configs, desc="Benchmarking forward (CuTe)"):
         results.append(run_benchmark(cfg))
 
