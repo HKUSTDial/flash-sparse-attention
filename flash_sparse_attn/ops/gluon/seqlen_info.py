@@ -43,7 +43,7 @@ def get_seqlen_info(
         else:
             seqlen = gl.load(cu_seqlens + batch_idx + 1) - offset
     else:
-        offset = gl.to_tensor(0)
+        offset = batch_idx * seqlen_static
         seqlen = gl.load(seqused + batch_idx) if HAS_SEQUSED else seqlen_static
     padded_offset = (
         (offset + batch_idx * TILE_MN) // TILE_MN * TILE_MN if HAS_CU_SEQLENS else gl.to_tensor(0)

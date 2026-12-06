@@ -112,7 +112,15 @@ def _bwd_producer_sm90_kernel(
     iter = gl.to_tensor(0)
 
     # Load K and V
-    if config.HAS_CU_SEQLENS_K:
+    if gl.constexpr(len(desc_K.block_shape) == 5):
+        k_coords = [
+            0x40000000,
+            config.offset_k + config.actual_seqlen_k,
+            0x40000000 - config.actual_seqlen_k + config.n_block * config.TILE_N,
+            config.head_kv_idx,
+            0,
+        ]
+    elif config.HAS_CU_SEQLENS_K:
         k_coords = [config.offset_k + config.n_block * config.TILE_N, config.head_kv_idx, 0]
     else:
         k_coords = [config.batch_idx, config.n_block * config.TILE_N, config.head_kv_idx, 0]
@@ -1214,6 +1222,10 @@ def _bwd_sm90_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Early exit if the n_block is outside the sequence
+    if config.is_n_empty():
+        return
+
     # Create block scheduler
     block_sched = AttnBwdBlockScheduler.create(config)
 
@@ -1224,7 +1236,7 @@ def _bwd_sm90_kernel(
     softmax_sched = SoftmaxScheduler.create(config)
 
     # Early exit if no m_blocks to process
-    if block_sched.is_empty():
+    if block_sched.is_m_empty():
         return
 
     # Allocate shared memory
@@ -1592,8 +1604,8 @@ def _flash_attn_backward_sm90(
         gl.float32 if is_split_qo else (gl.bfloat16 if dv.dtype == torch.bfloat16 else gl.float16)
     )
     q_block_shape = [1, TILE_M, 1, TILE_K]
-    k_block_shape = [1, TILE_N, 1, TILE_K]
-    v_block_shape = [1, TILE_N, 1, TILE_K]
+    k_block_shape = [1, TILE_N, 1, TILE_K] if seqused_k is None else [1, 1, TILE_N, 1, TILE_K]
+    v_block_shape = [1, TILE_N, 1, TILE_K] if seqused_k is None else [1, 1, TILE_N, 1, TILE_K]
     lse_block_shape = [1, 1, TILE_M]
     do_block_shape = [1, TILE_M, 1, TILE_K]
     dpsum_block_shape = [1, 1, TILE_M]
@@ -1610,8 +1622,29 @@ def _flash_attn_backward_sm90(
     dk_layout = gl.NVMMASharedLayout.get_default_for(dk_block_shape, dk_dtype)
     dv_layout = gl.NVMMASharedLayout.get_default_for(dv_block_shape, dv_dtype)
     desc_q = TensorDescriptor.from_tensor(q, q_block_shape, q_layout)
-    desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
-    desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
+    if seqused_k is None:
+        desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
+        desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
+    else:
+        k_rows = k.flatten(0, 1)
+        v_rows = v.flatten(0, 1)
+        desc_k = TensorDescriptor(
+            k_rows,
+            [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+            [2**34 - k_rows.stride(0), k_rows.stride(0), *k_rows.stride()],
+            k_block_shape,
+            k_layout,
+        )
+        desc_v = TensorDescriptor(
+            v_rows,
+            [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+            [2**34 - v_rows.stride(0), v_rows.stride(0), *v_rows.stride()],
+            v_block_shape,
+            v_layout,
+        )
+        desc_k.allow_small_alloc = True
+        desc_v.allow_small_alloc = True
+
     desc_lse = TensorDescriptor.from_tensor(lse_log2, lse_block_shape, lse_layout)
     desc_do = TensorDescriptor.from_tensor(dout, do_block_shape, do_layout)
     desc_dpsum = TensorDescriptor.from_tensor(dpsum, dpsum_block_shape, dpsum_layout)
@@ -1848,8 +1881,8 @@ def _flash_attn_varlen_backward_sm90(
         gl.float32 if is_split_qo else (gl.bfloat16 if dv.dtype == torch.bfloat16 else gl.float16)
     )
     q_block_shape = [TILE_M, 1, TILE_K]
-    k_block_shape = [TILE_N, 1, TILE_K]
-    v_block_shape = [TILE_N, 1, TILE_K]
+    k_block_shape = [1, 1, TILE_N, 1, TILE_K]
+    v_block_shape = [1, 1, TILE_N, 1, TILE_K]
     lse_block_shape = [1, TILE_M]
     do_block_shape = [TILE_M, 1, TILE_K]
     dpsum_block_shape = [1, TILE_M]
@@ -1866,8 +1899,22 @@ def _flash_attn_varlen_backward_sm90(
     dk_layout = gl.NVMMASharedLayout.get_default_for(dk_block_shape, dk_dtype)
     dv_layout = gl.NVMMASharedLayout.get_default_for(dv_block_shape, dv_dtype)
     desc_q = TensorDescriptor.from_tensor(q, q_block_shape, q_layout)
-    desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
-    desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
+    desc_k = TensorDescriptor(
+        k,
+        [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+        [2**34 - k.stride(0), k.stride(0), *k.stride()],
+        k_block_shape,
+        k_layout,
+    )
+    desc_v = TensorDescriptor(
+        v,
+        [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+        [2**34 - v.stride(0), v.stride(0), *v.stride()],
+        v_block_shape,
+        v_layout,
+    )
+    desc_k.allow_small_alloc = True
+    desc_v.allow_small_alloc = True
     desc_lse = TensorDescriptor.from_tensor(lse_log2, lse_block_shape, lse_layout)
     desc_do = TensorDescriptor.from_tensor(dout, do_block_shape, do_layout)
     desc_dpsum = TensorDescriptor.from_tensor(dpsum, dpsum_block_shape, dpsum_layout)

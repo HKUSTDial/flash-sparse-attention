@@ -473,6 +473,10 @@ def _bwd_sm80_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Early exit if the m_block is outside the sequence
+    if config.is_n_empty():
+        return
+
     # Create pointer scheduler
     ptrs_sched = AttnBwdPointerScheduler.create(
         config=config,
@@ -524,7 +528,7 @@ def _bwd_sm80_kernel(
     softmax_sched = SoftmaxScheduler.create(config)
 
     # Early exit if no m_blocks to process
-    if block_sched.is_empty():
+    if block_sched.is_m_empty():
         return
 
     # Allocate shared memory

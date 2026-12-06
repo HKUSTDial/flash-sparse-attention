@@ -321,6 +321,8 @@ class AttnFwdConfig:
     softmax_scale_log2: gl.tensor
     softmax_threshold: gl.tensor
     value_scale: gl.tensor
+    seqlen_q: gl.tensor
+    seqlen_k: gl.tensor
     actual_seqlen_q: gl.tensor
     actual_seqlen_k: gl.tensor
     offset_q: gl.tensor
@@ -377,6 +379,8 @@ class AttnFwdConfig:
         softmax_scale_log2,
         softmax_threshold,
         value_scale,
+        seqlen_q,
+        seqlen_k,
         actual_seqlen_q,
         actual_seqlen_k,
         offset_q,
@@ -430,6 +434,8 @@ class AttnFwdConfig:
         self.softmax_scale_log2 = softmax_scale_log2
         self.softmax_threshold = softmax_threshold
         self.value_scale = value_scale
+        self.seqlen_q = seqlen_q
+        self.seqlen_k = seqlen_k
         self.actual_seqlen_q = actual_seqlen_q
         self.actual_seqlen_k = actual_seqlen_k
         self.offset_q = offset_q
@@ -690,6 +696,8 @@ class AttnFwdConfig:
             gl.to_tensor(softmax_scale_log2),
             gl.to_tensor(softmax_threshold),
             gl.to_tensor(v_scale),
+            gl.to_tensor(seqlen_q),
+            gl.to_tensor(seqlen_k),
             gl.to_tensor(actual_seqlen_q),
             gl.to_tensor(actual_seqlen_k),
             gl.to_tensor(offset_q),
@@ -734,6 +742,19 @@ class AttnFwdConfig:
             HAS_SEQUSED_Q,
             HAS_SEQUSED_K,
         )
+
+    @gluon.jit
+    def is_m_empty(self) -> gl.tensor:
+        """
+        Check whether the current query-block lies entirely outside the sequence.
+
+        :return: boolean tensor indicating whether there are no valid rows in the M tile
+        """
+        if self.HAS_CU_SEQLENS_Q or self.HAS_SEQUSED_Q:
+            return (
+                self.m_block * self.TILE_M >= self.actual_seqlen_q * self.QHEAD_PER_KVHEAD_PACKGQA
+            )
+        return gl.to_tensor(False)
 
     @gluon.jit
     def get_softmax_threshold_log2(self) -> gl.tensor:
@@ -863,6 +884,8 @@ class AttnBwdConfig:
     query_scale: gl.tensor
     key_scale: gl.tensor
     value_scale: gl.tensor
+    seqlen_q: gl.tensor
+    seqlen_k: gl.tensor
     actual_seqlen_q: gl.tensor
     actual_seqlen_k: gl.tensor
     offset_q: gl.tensor
@@ -935,6 +958,8 @@ class AttnBwdConfig:
         query_scale,
         key_scale,
         value_scale,
+        seqlen_q,
+        seqlen_k,
         actual_seqlen_q,
         actual_seqlen_k,
         offset_q,
@@ -1004,6 +1029,8 @@ class AttnBwdConfig:
         self.query_scale = query_scale
         self.key_scale = key_scale
         self.value_scale = value_scale
+        self.seqlen_q = seqlen_q
+        self.seqlen_k = seqlen_k
         self.actual_seqlen_q = actual_seqlen_q
         self.actual_seqlen_k = actual_seqlen_k
         self.offset_q = offset_q
@@ -1322,6 +1349,8 @@ class AttnBwdConfig:
             gl.to_tensor(q_scale),
             gl.to_tensor(k_scale),
             gl.to_tensor(v_scale),
+            gl.to_tensor(seqlen_q),
+            gl.to_tensor(seqlen_k),
             gl.to_tensor(actual_seqlen_q),
             gl.to_tensor(actual_seqlen_k),
             gl.to_tensor(offset_q),
@@ -1380,6 +1409,17 @@ class AttnBwdConfig:
             HAS_SEQUSED_Q,
             HAS_SEQUSED_K,
         )
+
+    @gluon.jit
+    def is_n_empty(self) -> gl.tensor:
+        """
+        Check whether the current key-block lies entirely outside the sequence.
+
+        :return: boolean tensor indicating whether there are no valid rows in the N tile
+        """
+        if self.HAS_CU_SEQLENS_K or self.HAS_SEQUSED_K:
+            return self.n_block * self.TILE_N >= self.actual_seqlen_k
+        return gl.to_tensor(False)
 
     @gluon.jit
     def get_softmax_threshold_log2(self, m_block: gl.tensor) -> gl.tensor:
@@ -1698,7 +1738,7 @@ class AttnFwdBlockScheduler:
         )
 
     @gluon.jit
-    def is_empty(self) -> gl.tensor:
+    def is_n_empty(self) -> gl.tensor:
         """
         Check whether all forward key-block ranges are empty.
 
@@ -1842,7 +1882,7 @@ class AttnBwdBlockScheduler:
         )
 
     @gluon.jit
-    def is_empty(self) -> gl.tensor:
+    def is_m_empty(self) -> gl.tensor:
         """
         Check whether all backward query-block ranges are empty.
 

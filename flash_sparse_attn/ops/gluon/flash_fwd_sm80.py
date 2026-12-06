@@ -330,6 +330,10 @@ def _fwd_sm80_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Early exit if the m_block is outside the sequence
+    if config.is_m_empty():
+        return
+
     # Create pointer scheduler
     ptrs_sched = AttnFwdPointerScheduler.create(
         config=config,
@@ -366,7 +370,7 @@ def _fwd_sm80_kernel(
     softmax_sched = SoftmaxScheduler.create(config)
 
     # Early exit if no n_blocks to process
-    if block_sched.is_empty():
+    if block_sched.is_n_empty():
         empty_o = gl.zeros(
             [TILE_M, TILE_K],
             mOut.dtype.element_ty,
