@@ -49,7 +49,16 @@ def _fwd_load_sm90_kernel(
     n_block,
     iter,
 ):
-    if config.HAS_CU_SEQLENS_K:
+    if gl.constexpr(len(desc.block_shape) == 5):
+        coords = [
+            0x40000000,
+            config.offset_k + config.actual_seqlen_k,
+            0x40000000 - config.actual_seqlen_k + n_block * config.TILE_N,
+            config.head_kv_idx,
+            0,
+        ]
+        shape: gl.constexpr = [1, 1, config.TILE_N, 1, config.TILE_K]
+    elif config.HAS_CU_SEQLENS_K:
         coords = [config.offset_k + n_block * config.TILE_N, config.head_kv_idx, 0]
         shape: gl.constexpr = [config.TILE_N, 1, config.TILE_K]
     else:
@@ -493,8 +502,8 @@ def _fwd_inner_sm90_kernel(
         if not config.IS_SPARSE and not IS_FIRST:
             # NOTE: Complete PV before rescaling accumulated O.
             # Wait for O
-            # TODO: Improve steady-state softmax/PV overlap in generated code.
-            # Gluon emits no FFMA/EX2 before wait0 yet.
+            # TODO: move independent softmax and pack work before wait0 once supported upstream
+            # https://github.com/triton-lang/triton/issues/13133
             acc_O, rP_prev = warpgroup_mma_wait(num_outstanding=0, deps=(O_pending, rP_prev))
 
             # Release V
@@ -974,6 +983,10 @@ def _fwd_sm90_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Early exit if the m_block is outside the sequence
+    if config.is_m_empty():
+        return
+
     # Create pointer scheduler
     ptrs_sched = AttnFwdPointerScheduler.create(
         config=config,
@@ -998,7 +1011,7 @@ def _fwd_sm90_kernel(
     softmax_sched = SoftmaxScheduler.create(config)
 
     # Early exit if no n_blocks to process
-    if block_sched.is_empty():
+    if block_sched.is_n_empty():
         empty_o = gl.zeros(
             [TILE_M, TILE_K],
             mOut.dtype.element_ty,
@@ -1228,7 +1241,7 @@ def _flash_attn_forward_sm90(
         else [1, max(TILE_M // qhead_per_kvhead, 1), 1, min(qhead_per_kvhead, TILE_M), TILE_K]
     )
     k_block_shape = [1, TILE_N, 1, TILE_K]
-    v_block_shape = [1, TILE_N, 1, TILE_K]
+    v_block_shape = [1, TILE_N, 1, TILE_K] if seqused_k is None else [1, 1, TILE_N, 1, TILE_K]
     q_layout = gl.NVMMASharedLayout.get_default_for(q_block_shape, q_dtype)
     k_layout = gl.NVMMASharedLayout.get_default_for(k_block_shape, k_dtype)
     v_layout = gl.NVMMASharedLayout.get_default_for(v_block_shape, v_dtype)
@@ -1238,7 +1251,18 @@ def _flash_attn_forward_sm90(
         q_layout,
     )
     desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
-    desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
+    if seqused_k is None:
+        desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
+    else:
+        v_rows = v.flatten(0, 1)
+        desc_v = TensorDescriptor(
+            v_rows,
+            [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+            [2**34 - v_rows.stride(0), v_rows.stride(0), *v_rows.stride()],
+            v_block_shape,
+            v_layout,
+        )
+        desc_v.allow_small_alloc = True
     triton.set_allocator(alloc_fn)
 
     # Get the grid for the kernel launch
@@ -1418,7 +1442,7 @@ def _flash_attn_varlen_forward_sm90(
     v_dtype = gl.bfloat16 if v.dtype == torch.bfloat16 else gl.float16
     q_block_shape = [1, 1, TILE_M // qhead_per_kvhead_packgqa, qhead_per_kvhead_packgqa, TILE_K]
     k_block_shape = [TILE_N, 1, TILE_K]
-    v_block_shape = [TILE_N, 1, TILE_K]
+    v_block_shape = [1, 1, TILE_N, 1, TILE_K]
     q_layout = gl.NVMMASharedLayout.get_default_for(q_block_shape, q_dtype)
     k_layout = gl.NVMMASharedLayout.get_default_for(k_block_shape, k_dtype)
     v_layout = gl.NVMMASharedLayout.get_default_for(v_block_shape, v_dtype)
@@ -1433,7 +1457,14 @@ def _flash_attn_varlen_forward_sm90(
     # https://github.com/triton-lang/triton/issues/13001
     desc_q.allow_small_alloc = True
     desc_k = TensorDescriptor.from_tensor(k, k_block_shape, k_layout)
-    desc_v = TensorDescriptor.from_tensor(v, v_block_shape, v_layout)
+    desc_v = TensorDescriptor(
+        v,
+        [0x7FFF0000, 0x7FFF0000, 0x40000000, num_heads_kv, head_dim],
+        [2**34 - v.stride(0), v.stride(0), *v.stride()],
+        v_block_shape,
+        v_layout,
+    )
+    desc_v.allow_small_alloc = True
     triton.set_allocator(alloc_fn)
 
     # Get the grid for the kernel launch
