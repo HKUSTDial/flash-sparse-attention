@@ -41,7 +41,6 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Backend Guide: api_reference.md
-  - 后端指南: api_reference_zh.md
   - API: api.md
 
 watch:

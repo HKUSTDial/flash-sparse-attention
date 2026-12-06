@@ -1,7 +1,5 @@
 # Backend Guide
 
-**English** | [简体中文](api_reference_zh.md)
-
 Flash Sparse Attention provides a stable package-level API and explicit backend-specific APIs.
 The package-level API is recommended for applications; explicit imports are useful for testing,
 benchmarking, and backend-specific features.
