@@ -515,9 +515,6 @@ def _flash_attn_backward(
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    dq: Optional[torch.Tensor] = None,
-    dk: Optional[torch.Tensor] = None,
-    dv: Optional[torch.Tensor] = None,
     tile_m: Optional[int] = None,
     tile_n: Optional[int] = None,
     num_warps: Optional[int] = None,
@@ -610,9 +607,9 @@ def _flash_attn_backward(
     # Allocate outputs
     seqlen_q_rounded = (seqlen_q + TILE_M - 1) // TILE_M * TILE_M
     seqlen_k_rounded = (seqlen_k + TILE_N - 1) // TILE_N * TILE_N
-    dq = dq if dq is not None else torch.empty_like(q, dtype=dout.dtype)
-    dk = dk if dk is not None else torch.zeros_like(k, dtype=dout.dtype)
-    dv = dv if dv is not None else torch.zeros_like(v, dtype=dout.dtype)
+    dq = torch.empty_like(q, dtype=dout.dtype)
+    dk = torch.zeros_like(k, dtype=dout.dtype)
+    dv = torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (batch_size, num_heads_q, seqlen_q_rounded),
         dtype=torch.float32,
@@ -803,9 +800,6 @@ def _flash_attn_varlen_backward(
     v_scale: Optional[torch.Tensor] = None,
     seqused_q: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    dq: Optional[torch.Tensor] = None,
-    dk: Optional[torch.Tensor] = None,
-    dv: Optional[torch.Tensor] = None,
     tile_m: Optional[int] = None,
     tile_n: Optional[int] = None,
     num_warps: Optional[int] = None,
@@ -904,9 +898,9 @@ def _flash_attn_varlen_backward(
     # Allocate outputs
     total_q_rounded = (total_q + batch_size * TILE_M - 1) // TILE_M * TILE_M
     total_k_rounded = (total_k + batch_size * TILE_N - 1) // TILE_N * TILE_N
-    dq = dq if dq is not None else torch.empty_like(q, dtype=dout.dtype)
-    dk = dk if dk is not None else torch.zeros_like(k, dtype=dout.dtype)
-    dv = dv if dv is not None else torch.zeros_like(v, dtype=dout.dtype)
+    dq = torch.empty_like(q, dtype=dout.dtype)
+    dk = torch.zeros_like(k, dtype=dout.dtype)
+    dv = torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (num_heads_q, total_q_rounded),
         dtype=torch.float32,

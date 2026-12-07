@@ -486,8 +486,6 @@ def _flash_attn_forward(
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
-    lse: Optional[torch.Tensor] = None,
     tile_m: Optional[int] = None,
     tile_n: Optional[int] = None,
     num_warps: Optional[int] = None,
@@ -576,19 +574,11 @@ def _flash_attn_forward(
         num_splits = 1
 
     # Allocate outputs
-    out = (
-        out
-        if out is not None
-        else torch.empty_like(q, dtype=q_scale.dtype if is_quant else q.dtype)
-    )
-    lse = (
-        lse
-        if lse is not None
-        else torch.empty(
-            (batch_size, num_heads_q, seqlen_q),
-            dtype=torch.float32,
-            device=q.device,
-        )
+    out = torch.empty_like(q, dtype=q_scale.dtype if is_quant else q.dtype)
+    lse = torch.empty(
+        (batch_size, num_heads_q, seqlen_q),
+        dtype=torch.float32,
+        device=q.device,
     )
     if is_split_kv:
         out_partial = torch.empty(
@@ -732,8 +722,6 @@ def _flash_attn_varlen_forward(
     v_scale: Optional[torch.Tensor] = None,
     seqused_q: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
-    lse: Optional[torch.Tensor] = None,
     tile_m: Optional[int] = None,
     tile_n: Optional[int] = None,
     num_warps: Optional[int] = None,

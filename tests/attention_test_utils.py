@@ -402,7 +402,6 @@ def run_base_decode_case(
     backend: AttentionBackend,
     is_sparse: bool,
     is_local: bool,
-    use_output_buffers: bool,
     head_dim: int,
     dtype: torch.dtype = CORRECTNESS_DTYPE,
 ) -> None:
@@ -410,10 +409,6 @@ def run_base_decode_case(
     q = torch.randn(2, 1, 32, head_dim, device=device, dtype=dtype)
     k = torch.randn(2, 1024, 2, head_dim, device=device, dtype=dtype)
     v = torch.randn_like(k)
-    out_buffer = torch.empty_like(q) if use_output_buffers else None
-    lse_buffer = (
-        torch.empty(2, 32, 1, device=device, dtype=torch.float32) if use_output_buffers else None
-    )
     softmax_scale = head_dim**-0.5
     out, lse = backend.flash_attn_func(
         q,
@@ -422,8 +417,6 @@ def run_base_decode_case(
         is_local=is_local,
         is_sparse=is_sparse,
         softmax_scale=softmax_scale,
-        out=out_buffer,
-        lse=lse_buffer,
         return_lse=True,
         is_autotune=False,
     )
@@ -436,9 +429,6 @@ def run_base_decode_case(
         is_local=is_local,
         is_sparse=is_sparse,
     )
-    if use_output_buffers:
-        assert out.data_ptr() == out_buffer.data_ptr()
-        assert lse.data_ptr() == lse_buffer.data_ptr()
     kind = _kind(is_sparse)
     _assert_close(
         name=f"{kind}-base-decode",

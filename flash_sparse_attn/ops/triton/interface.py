@@ -37,8 +37,6 @@ class FlashAttnFunc(torch.autograd.Function):
         key_scale: Optional[torch.Tensor] = None,
         value_scale: Optional[torch.Tensor] = None,
         seqused_k: Optional[torch.Tensor] = None,
-        out: Optional[torch.Tensor] = None,
-        lse: Optional[torch.Tensor] = None,
         is_autotune: bool = True,
         skip_checks: bool = False,
         return_lse: bool = False,
@@ -65,8 +63,6 @@ class FlashAttnFunc(torch.autograd.Function):
             k_scale=key_scale,
             v_scale=value_scale,
             seqused_k=seqused_k,
-            out=out,
-            lse=lse,
             is_autotune=is_autotune,
             skip_checks=skip_checks,
         )
@@ -154,8 +150,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         value_scale: Optional[torch.Tensor] = None,
         seqused_q: Optional[torch.Tensor] = None,
         seqused_k: Optional[torch.Tensor] = None,
-        out: Optional[torch.Tensor] = None,
-        lse: Optional[torch.Tensor] = None,
         is_autotune: bool = True,
         skip_checks: bool = False,
         return_lse: bool = False,
@@ -187,8 +181,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             v_scale=value_scale,
             seqused_q=seqused_q,
             seqused_k=seqused_k,
-            out=out,
-            lse=lse,
             is_autotune=is_autotune,
             skip_checks=skip_checks,
         )
@@ -294,8 +286,6 @@ def flash_attn_func(
     key_scale: Optional[torch.Tensor] = None,
     value_scale: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
-    lse: Optional[torch.Tensor] = None,
     is_autotune: bool = True,
     skip_checks: bool = False,
     return_lse: bool = False,
@@ -322,8 +312,6 @@ def flash_attn_func(
     :param key_scale: Optional per-tensor scale for key dequantization.
     :param value_scale: Optional per-tensor scale for value dequantization.
     :param seqused_k: Optional tensor of shape [batch_size] indicating the actual sequence lengths for keys/values.
-    :param out: Optional preallocated output tensor with shape [batch_size, seqlen_q, num_heads, head_dim].
-    :param lse: Optional preallocated logsumexp tensor with shape [batch_size, num_heads, seqlen_q].
     :param is_autotune: If True, use the cached launch config when present, on cache miss, run autotune and store the selected config. If False, use default launch config.
     :param skip_checks: Whether to skip input validation checks for faster performance.
     :param return_lse: Whether to return the logsumexp tensor for numerical stability analysis. If True, returns a tuple (out, lse). If False, returns only out.
@@ -350,8 +338,6 @@ def flash_attn_func(
         key_scale,
         value_scale,
         seqused_k,
-        out,
-        lse,
         is_autotune,
         skip_checks,
         return_lse,
@@ -383,8 +369,6 @@ def flash_attn_varlen_func(
     value_scale: Optional[torch.Tensor] = None,
     seqused_q: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
-    lse: Optional[torch.Tensor] = None,
     is_autotune: bool = True,
     skip_checks: bool = False,
     return_lse: bool = False,
@@ -415,8 +399,6 @@ def flash_attn_varlen_func(
     :param value_scale: Optional per-tensor scale for value dequantization.
     :param seqused_q: Optional tensor of shape [total_seqlen_q] indicating the actual sequence lengths for queries. If provided, overrides cu_seqlens_q for masking.
     :param seqused_k: Optional tensor of shape [total_seqlen_k] indicating the actual sequence lengths for keys/values. If provided, overrides cu_seqlens_k for masking.
-    :param out: Optional preallocated output tensor with shape [batch_size, seqlen_q, num_heads, head_dim].
-    :param lse: Optional preallocated logsumexp tensor with shape [batch_size, num_heads, seqlen_q].
     :param is_autotune: If True, use the cached launch config when present, on cache miss, run autotune and store the selected config. If False, use default launch config.
     :param skip_checks: Whether to skip input validation checks for faster performance.
     :param return_lse: Whether to return the logsumexp tensor for numerical stability analysis. If True, returns a tuple (out, lse). If False, returns only out.
@@ -448,8 +430,6 @@ def flash_attn_varlen_func(
         value_scale,
         seqused_q,
         seqused_k,
-        out,
-        lse,
         is_autotune,
         skip_checks,
         return_lse,
