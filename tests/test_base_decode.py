@@ -7,15 +7,13 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 
 
 @pytest.mark.parametrize("is_sparse", [False, True], ids=["dense", "sparse"])
-@pytest.mark.parametrize("use_output_buffers", [False, True])
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_base_decode(attention_backend, is_sparse, use_output_buffers, is_local, head_dim):
+def test_base_decode(attention_backend, is_sparse, is_local, head_dim):
     set_seed(0)
     run_base_decode_case(
         backend=attention_backend,
         is_sparse=is_sparse,
         is_local=is_local,
-        use_output_buffers=use_output_buffers,
         head_dim=head_dim,
     )

@@ -41,8 +41,6 @@ class FlashAttnFunc(torch.autograd.Function):
         num_kv_splits: Optional[int] = None,
         num_qo_splits: Optional[int] = None,
         seqused_k: Optional[torch.Tensor] = None,
-        out: Optional[torch.Tensor] = None,
-        lse: Optional[torch.Tensor] = None,
         skip_checks: bool = False,
         return_lse: bool = False,
     ):
@@ -73,8 +71,6 @@ class FlashAttnFunc(torch.autograd.Function):
             softmax_threshold=softmax_threshold,
             num_splits=num_kv_splits,
             seqused_k=seqused_k,
-            out=out,
-            lse=lse,
             skip_checks=skip_checks,
         )
 
@@ -156,8 +152,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         num_qo_splits: Optional[int] = None,
         seqused_q: Optional[torch.Tensor] = None,
         seqused_k: Optional[torch.Tensor] = None,
-        out: Optional[torch.Tensor] = None,
-        lse: Optional[torch.Tensor] = None,
         skip_checks: bool = False,
         return_lse: bool = False,
     ):
@@ -193,8 +187,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             num_splits=num_kv_splits,
             seqused_q=seqused_q,
             seqused_k=seqused_k,
-            out=out,
-            lse=lse,
             skip_checks=skip_checks,
         )
 
@@ -297,8 +289,6 @@ def flash_attn_func(
     key_scale: Optional[torch.Tensor] = None,
     value_scale: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
-    lse: Optional[torch.Tensor] = None,
     skip_checks: bool = False,
     return_lse: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
@@ -323,8 +313,6 @@ def flash_attn_func(
     :param key_scale: Optional per-tensor scale for key dequantization.
     :param value_scale: Optional per-tensor scale for value dequantization.
     :param seqused_k: Optional tensor of shape [batch_size] indicating the actual sequence lengths for keys/values.
-    :param out: Optional preallocated output tensor with shape [batch_size, seqlen_q, num_heads, head_dim].
-    :param lse: Optional preallocated logsumexp tensor with shape [batch_size, num_heads, seqlen_q].
     :param skip_checks: Whether to skip input validation checks for faster performance.
     :param return_lse: Whether to return the logsumexp tensor for numerical stability analysis. If True, returns a tuple (out, lse). If False, returns only out.
 
@@ -346,8 +334,6 @@ def flash_attn_func(
         num_kv_splits,
         num_qo_splits,
         seqused_k,
-        out,
-        lse,
         skip_checks,
         return_lse,
     )
@@ -377,8 +363,6 @@ def flash_attn_varlen_func(
     value_scale: Optional[torch.Tensor] = None,
     seqused_q: Optional[torch.Tensor] = None,
     seqused_k: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
-    lse: Optional[torch.Tensor] = None,
     skip_checks: bool = False,
     return_lse: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
@@ -408,8 +392,6 @@ def flash_attn_varlen_func(
     :param value_scale: Optional per-tensor scale for value dequantization.
     :param seqused_q: Optional tensor of shape [total_seqlen_q] indicating the actual sequence lengths for queries. If provided, overrides cu_seqlens_q for masking.
     :param seqused_k: Optional tensor of shape [total_seqlen_k] indicating the actual sequence lengths for keys/values. If provided, overrides cu_seqlens_k for masking.
-    :param out: Optional preallocated output tensor with shape [batch_size, seqlen_q, num_heads, head_dim].
-    :param lse: Optional preallocated logsumexp tensor with shape [batch_size, num_heads, seqlen_q].
     :param skip_checks: Whether to skip input validation checks for faster performance.
     :param return_lse: Whether to return the logsumexp tensor for numerical stability analysis. If True, returns a tuple (out, lse). If False, returns only out.
 
@@ -436,8 +418,6 @@ def flash_attn_varlen_func(
         num_qo_splits,
         seqused_q,
         seqused_k,
-        out,
-        lse,
         skip_checks,
         return_lse,
     )
