@@ -228,9 +228,9 @@ def _fwd_sm80_kernel(
     TILE_M: gl.constexpr,
     TILE_N: gl.constexpr,
     TILE_K: gl.constexpr,
+    warp_size: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    warp_size: gl.constexpr = 32
     element_bits: gl.constexpr = mQ.dtype.element_ty.primitive_bitwidth
     elements_per_thread: gl.constexpr = 128 // element_bits
     copy_atom_k: gl.constexpr = min(TILE_K, 1024 // element_bits)
@@ -798,10 +798,11 @@ def _flash_attn_forward_sm80(
         )
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_M = tile_m if tile_m is not None else 128
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     TILE_N = tile_n if tile_n is not None else 64
-    num_warps = num_threads // 32 if num_threads is not None else 4
+    num_warps = num_threads // warp_size if num_threads is not None else 4
     if is_split_kv and num_splits is None:
         num_splits = num_splits_heuristic(
             batch_size=batch_size,
@@ -896,6 +897,7 @@ def _flash_attn_forward_sm80(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        warp_size=warp_size,
         num_warps=num_warps,
         num_stages=1,  # only change compiler metadata
     )
@@ -970,9 +972,10 @@ def _flash_attn_varlen_forward_sm80(
         )
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_M = tile_m if tile_m is not None else 128
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
-    num_warps = num_threads // 32 if num_threads is not None else 4
+    num_warps = num_threads // warp_size if num_threads is not None else 4
     TILE_N = tile_n if tile_n is not None else 64
     if is_split_kv and num_splits is None:
         num_splits = num_splits_heuristic(
@@ -1068,6 +1071,7 @@ def _flash_attn_varlen_forward_sm80(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        warp_size=warp_size,
         num_warps=num_warps,
         num_stages=1,  # only change compiler metadata
     )

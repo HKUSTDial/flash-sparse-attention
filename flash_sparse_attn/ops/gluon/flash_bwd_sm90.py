@@ -1139,6 +1139,7 @@ def _bwd_sm90_kernel(
     TILE_M: gl.constexpr,
     TILE_N: gl.constexpr,
     TILE_K: gl.constexpr,
+    warp_size: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     mma_s_layout: gl.constexpr = gl.NVMMADistributedLayout(
@@ -1523,10 +1524,11 @@ def _flash_attn_backward_sm90(
         )
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_N = tile_n if tile_n is not None else 128
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     TILE_M = tile_m if tile_m is not None else min(64, 8192 // TILE_K)
-    num_warps = num_threads // 32 if num_threads is not None else 8
+    num_warps = num_threads // warp_size if num_threads is not None else 8
     maxnreg = 168 if head_dim >= 128 else 152
     if is_split_qo and num_splits is None:
         num_splits = num_splits_heuristic(
@@ -1697,6 +1699,7 @@ def _flash_attn_backward_sm90(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        warp_size=warp_size,
         num_warps=num_warps,
         num_stages=1,  # only change compiler metadata
         maxnreg=maxnreg,  # redistribute registers from the producer to compute warps
@@ -1786,10 +1789,11 @@ def _flash_attn_varlen_backward_sm90(
         )
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_N = tile_n if tile_n is not None else 128
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     TILE_M = tile_m if tile_m is not None else min(64, 8192 // TILE_K)
-    num_warps = num_threads // 32 if num_threads is not None else 8
+    num_warps = num_threads // warp_size if num_threads is not None else 8
     maxnreg = 168 if head_dim >= 128 else 152
     if is_split_qo and num_splits is None:
         num_splits = num_splits_heuristic(
@@ -1972,6 +1976,7 @@ def _flash_attn_varlen_backward_sm90(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        warp_size=warp_size,
         num_warps=num_warps,
         num_stages=1,  # only change compiler metadata
         maxnreg=maxnreg,  # redistribute registers from the producer to compute warps
