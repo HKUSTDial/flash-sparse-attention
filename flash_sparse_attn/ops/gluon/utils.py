@@ -1,4 +1,5 @@
 import functools
+
 import torch
 import triton
 from typing import Optional
@@ -177,23 +178,30 @@ def num_splits_heuristic(
         window_sink = min(max(window_sink, 0), max(seqlen_loop - window_near, 0))
         distance_span = max(seqlen_loop - window_sink - window_near, 0)
         max_window_left = triton.cdiv(distance_span, max(num_heads_kv, 1))
-        distant_blocks = triton.cdiv(max_window_left, TILE_LOOP)
-        near_blocks = 1 if window_near > 0 else 0
+        distant_blocks = (
+            triton.cdiv(max_window_left + TILE_LOOP - 1, TILE_LOOP) if max_window_left > 0 else 0
+        )
+        near_blocks = triton.cdiv(window_near, TILE_LOOP)
         sink_blocks = triton.cdiv(window_sink, TILE_LOOP)
         max_split_blocks = max(distant_blocks + near_blocks + sink_blocks, 1)
         effective_loop_blocks = min(num_loop_blocks, max_split_blocks)
     max_splits = 1 << (max(num_SMs, 1).bit_length() - 1)
-    if effective_loop_blocks <= 4:
+    if (
+        total_parallel_blocks >= num_SMs
+        or effective_loop_blocks <= TILE_PARALLEL // TILE_LOOP
+        or (effective_loop_blocks <= 2 and total_parallel_blocks >= num_SMs // 8)
+    ):
         # 1 means no splitting
         return 1
-    return max(
+    num_splits = max(
         1,
         min(
-            num_SMs // max(total_parallel_blocks, 1),
+            num_SMs * TILE_PARALLEL // (TILE_LOOP * max(total_parallel_blocks, 1)),
             max_splits,
             effective_loop_blocks,
         ),
     )
+    return triton.cdiv(effective_loop_blocks, triton.cdiv(effective_loop_blocks, num_splits))
 
 
 def alloc_fn(size: int, alignment: int, stream):

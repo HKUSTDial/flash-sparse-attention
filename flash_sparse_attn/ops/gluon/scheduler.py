@@ -78,22 +78,23 @@ class AttnFwdGridIndex:
 
         :return: forward grid indices for the current program
         """
+        batch_split_idx = gl.program_id(2)
+        if IS_SPLIT_KV:
+            batch_idx = batch_split_idx // NUM_SPLITS
+            split_idx = batch_split_idx % NUM_SPLITS
+        else:
+            batch_idx = batch_split_idx
+            split_idx = gl.to_tensor(0)
         if IS_LPT:
-            gl.static_assert(
-                not PACK_GQA and not IS_SPLIT_KV,
-                "LPT does not support PackGQA or split KV",
-            )
             gl.static_assert(
                 seqlen_k is not None and head_dim is not None,
                 "LPT requires seqlen_k and head_dim",
             )
             num_m_blocks = gl.num_programs(0)
             num_heads = gl.num_programs(1)
-            num_batches = gl.num_programs(2)
-            tile_idx = gl.program_id(0) + num_m_blocks * (
-                gl.program_id(1) + num_heads * gl.program_id(2)
-            )
-            capacity = gl.maximum((50 * 1024 * 1024) // (seqlen_k * head_dim * 4), 1)
+            num_batches = gl.num_programs(2) // NUM_SPLITS if IS_SPLIT_KV else gl.num_programs(2)
+            tile_idx = gl.program_id(0) + num_m_blocks * (gl.program_id(1) + num_heads * batch_idx)
+            capacity = gl.maximum((50 * 1024 * 1024) // gl.maximum(seqlen_k * head_dim * 4, 1), 1)
             log2_capacity = gl.inline_asm_elementwise(
                 "bfind.u32 $0, $1;",
                 constraints="=r,r",
@@ -111,23 +112,18 @@ class AttnFwdGridIndex:
                 gl.maximum(num_heads * num_batches % swizzle, 1),
             )
             head_batch_idx = group_idx * swizzle + within_group % group_heads
+            m_block = num_m_blocks - 1 - within_group // group_heads
+            head_idx = head_batch_idx % num_heads
             return AttnFwdGridIndex(
-                num_m_blocks - 1 - within_group // group_heads,
+                m_block,
                 head_batch_idx // num_heads,
-                head_batch_idx % num_heads,
-                (head_batch_idx % num_heads) // QHEAD_PER_KVHEAD,
-                gl.to_tensor(0),
+                head_idx,
+                head_idx if PACK_GQA else head_idx // QHEAD_PER_KVHEAD,
+                split_idx,
             )
         else:
             m_block = gl.program_id(0)
             head_idx = gl.program_id(1)
-            batch_split_idx = gl.program_id(2)
-            if IS_SPLIT_KV:
-                batch_idx = batch_split_idx // NUM_SPLITS
-                split_idx = batch_split_idx - batch_idx * NUM_SPLITS
-            else:
-                batch_idx = batch_split_idx
-                split_idx = gl.to_tensor(0)
             head_kv_idx = head_idx if PACK_GQA else head_idx // QHEAD_PER_KVHEAD
             return AttnFwdGridIndex(
                 m_block,
@@ -196,7 +192,7 @@ class AttnBwdGridIndex:
         NUM_SPLITS: gl.constexpr = None,
         QHEAD_PER_KVHEAD: gl.constexpr = None,
         IS_SPLIT_QO: gl.constexpr = False,
-        IS_SPT: gl.constexpr = False,
+        IS_LPT: gl.constexpr = False,
     ) -> "AttnBwdGridIndex":
         """
         Decode the backward program IDs into attention grid indices.
@@ -211,27 +207,28 @@ class AttnBwdGridIndex:
         :type QHEAD_PER_KVHEAD: int
         :param IS_SPLIT_QO: boolean flag indicating if the QO range is split
         :type IS_SPLIT_QO: bool
-        :param IS_SPT: reverse N blocks within head groups
-        :type IS_SPT: bool
+        :param IS_LPT: reverse N blocks within head groups
+        :type IS_LPT: bool
 
         :return: backward grid indices for the current program
         """
-        if IS_SPT:
-            gl.static_assert(
-                not IS_SPLIT_QO,
-                "SPT does not support split QO",
-            )
+        batch_split_idx = gl.program_id(2)
+        if IS_SPLIT_QO:
+            batch_idx = batch_split_idx // NUM_SPLITS
+            split_idx = batch_split_idx % NUM_SPLITS
+        else:
+            batch_idx = batch_split_idx
+            split_idx = gl.to_tensor(0)
+        if IS_LPT:
             gl.static_assert(
                 seqlen_q is not None and head_dim is not None,
-                "SPT requires seqlen_q and head_dim",
+                "LPT requires seqlen_q and head_dim",
             )
             num_n_blocks = gl.num_programs(0)
             num_heads = gl.num_programs(1)
-            num_batches = gl.num_programs(2)
-            tile_idx = gl.program_id(0) + num_n_blocks * (
-                gl.program_id(1) + num_heads * gl.program_id(2)
-            )
-            capacity = gl.maximum(((50 * 1024 * 1024) // (seqlen_q * head_dim * 8)), 1)
+            num_batches = gl.num_programs(2) // NUM_SPLITS if IS_SPLIT_QO else gl.num_programs(2)
+            tile_idx = gl.program_id(0) + num_n_blocks * (gl.program_id(1) + num_heads * batch_idx)
+            capacity = gl.maximum((50 * 1024 * 1024) // gl.maximum(seqlen_q * head_dim * 8, 1), 1)
             log2_capacity = gl.inline_asm_elementwise(
                 "bfind.u32 $0, $1;",
                 constraints="=r,r",
@@ -249,23 +246,18 @@ class AttnBwdGridIndex:
                 gl.maximum(num_heads * num_batches % swizzle, 1),
             )
             head_batch_idx = group_idx * swizzle + within_group % group_heads
+            n_block = within_group // group_heads
+            head_idx = head_batch_idx % num_heads
             return AttnBwdGridIndex(
-                num_n_blocks - 1 - within_group // group_heads,
+                n_block,
                 head_batch_idx // num_heads,
-                head_batch_idx % num_heads,
-                (head_batch_idx % num_heads) // QHEAD_PER_KVHEAD,
-                gl.to_tensor(0),
+                head_idx,
+                head_idx // QHEAD_PER_KVHEAD,
+                split_idx,
             )
         else:
             n_block = gl.program_id(0)
             head_idx = gl.program_id(1)
-            batch_split_idx = gl.program_id(2)
-            if IS_SPLIT_QO:
-                batch_idx = batch_split_idx // NUM_SPLITS
-                split_idx = batch_split_idx - batch_idx * NUM_SPLITS
-            else:
-                batch_idx = batch_split_idx
-                split_idx = gl.to_tensor(0)
             head_kv_idx = head_idx // QHEAD_PER_KVHEAD
             return AttnBwdGridIndex(
                 n_block,
