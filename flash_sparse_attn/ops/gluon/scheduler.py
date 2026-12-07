@@ -2936,12 +2936,12 @@ class AttnBwdPointerScheduler:
             base_ptr=self.dk_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_dkn,
-            offs_mn=config.copy_dk_row_n_offs()
-            if not config.IS_SPLIT_QO
-            else config.mma_dk_row_n_offs(),
-            offs_k=config.copy_dk_col_k_offs()
-            if not config.IS_SPLIT_QO
-            else config.mma_dk_col_k_offs(),
+            offs_mn=config.mma_dk_row_n_offs()
+            if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1
+            else config.copy_dk_row_n_offs(),
+            offs_k=config.mma_dk_col_k_offs()
+            if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1
+            else config.copy_dk_col_k_offs(),
             TILE_K=config.TILE_K,
             SWAP_AB=SWAP_AB,
         )
@@ -2966,12 +2966,12 @@ class AttnBwdPointerScheduler:
             base_ptr=self.dv_base_ptr,
             mn_block=config.n_block,
             stride_seq=self.stride_dvn,
-            offs_mn=config.copy_dv_row_n_offs()
-            if not config.IS_SPLIT_QO
-            else config.mma_dv_row_n_offs(),
-            offs_k=config.copy_dv_col_k_offs()
-            if not config.IS_SPLIT_QO
-            else config.mma_dv_col_k_offs(),
+            offs_mn=config.mma_dv_row_n_offs()
+            if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1
+            else config.copy_dv_row_n_offs(),
+            offs_k=config.mma_dv_col_k_offs()
+            if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1
+            else config.copy_dv_col_k_offs(),
             TILE_K=config.TILE_K,
             SWAP_AB=SWAP_AB,
         )
@@ -3115,7 +3115,9 @@ class AttnBwdPointerScheduler:
         return make_seqlen_predicate(
             mn_block=config.n_block,
             actual_seqlen=config.actual_seqlen_k,
-            offs_mn=config.copy_dk_row_n_offs()[:, None],
+            offs_mn=config.mma_dk_row_n_offs()[:, None]
+            if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1
+            else config.copy_dk_row_n_offs()[:, None],
             TILE_MN=config.TILE_N,
         )
 
@@ -3132,7 +3134,9 @@ class AttnBwdPointerScheduler:
         return make_seqlen_predicate(
             mn_block=config.n_block,
             actual_seqlen=config.actual_seqlen_k,
-            offs_mn=config.copy_dv_row_n_offs()[:, None],
+            offs_mn=config.mma_dv_row_n_offs()[:, None]
+            if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1
+            else config.copy_dv_row_n_offs()[:, None],
             TILE_MN=config.TILE_N,
         )
 
