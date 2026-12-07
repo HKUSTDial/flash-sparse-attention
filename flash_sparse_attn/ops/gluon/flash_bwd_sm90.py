@@ -1175,7 +1175,7 @@ def _bwd_sm90_kernel(
         NUM_SPLITS=NUM_SPLITS,
         QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
         IS_SPLIT_QO=IS_SPLIT_QO,
-        IS_SPT=False,
+        IS_LPT=True,
     )
 
     # Load window sizes

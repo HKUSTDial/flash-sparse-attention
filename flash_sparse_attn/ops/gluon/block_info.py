@@ -100,38 +100,31 @@ def get_n_block_min_max(
         if IS_LOCAL:
             n_block_diag_min = gl.where(
                 seqlen_q == 1,
-                gl.maximum(gl.cdiv(gl.maximum(n_idx_near + 1, 0), TILE_N), 0),
+                gl.maximum(n_idx_near + 1, 0) // TILE_N,
                 n_block_min,
             )
-            n_block_diag_min = gl.maximum(n_block_diag_min, n_block_sink_exclude_max)
-            n_block_diag_max = n_block_max
             n_block_window_max = gl.maximum(n_block_window_max, n_block_window_min)
             n_block_diag_min = gl.maximum(n_block_diag_min, n_block_window_max)
-            total_n_blocks = gl.maximum(n_block_window_max - n_block_window_min, 0)
+            num_sink_blocks = n_block_sink_max
+            num_window_blocks = n_block_window_max - n_block_window_min
+            num_diag_blocks = gl.maximum(n_block_max - n_block_diag_min, 0)
+            total_n_blocks = num_sink_blocks + num_window_blocks + num_diag_blocks
             base = total_n_blocks // NUM_SPLITS
             extra = total_n_blocks % NUM_SPLITS
-            n_block_window_min_new = n_block_window_min + gl.where(
-                split_idx < extra,
-                split_idx * (base + 1),
-                extra * (base + 1) + (split_idx - extra) * base,
+            split_start = split_idx * base + gl.minimum(split_idx, extra)
+            split_end = split_start + base + (split_idx < extra).to(gl.int32)
+            n_block_sink_min = gl.minimum(split_start, num_sink_blocks)
+            n_block_sink_max = gl.minimum(split_end, num_sink_blocks)
+            window_start = split_start - num_sink_blocks
+            window_end = split_end - num_sink_blocks
+            n_block_window_max = n_block_window_min + gl.maximum(
+                gl.minimum(window_end, num_window_blocks), 0
             )
-            n_block_count = gl.where(split_idx < extra, base + 1, base)
-            n_block_window_max = gl.minimum(
-                n_block_window_min_new + n_block_count, n_block_window_max
+            n_block_window_min = n_block_window_min + gl.maximum(
+                gl.minimum(window_start, num_window_blocks), 0
             )
-            n_block_window_min = n_block_window_min_new
-            n_block_sink_max = gl.where(split_idx == 0, n_block_sink_max, 0)
-            n_block_non_diag_max = gl.maximum(n_block_window_max, n_block_sink_max)
-            n_block_max = gl.where(
-                split_idx >= NUM_SPLITS - 1,
-                n_block_diag_max,
-                n_block_non_diag_max,
-            )
-            n_block_min = gl.where(
-                split_idx >= NUM_SPLITS - 1,
-                n_block_diag_min,
-                n_block_non_diag_max,
-            )
+            n_block_min = n_block_diag_min + gl.maximum(window_start - num_window_blocks, 0)
+            n_block_max = n_block_diag_min + gl.maximum(window_end - num_window_blocks, 0)
         else:
             total_n_blocks = gl.maximum(n_block_max - n_block_min, 0)
             base = total_n_blocks // NUM_SPLITS
@@ -276,25 +269,23 @@ def get_m_block_min_max(
         m_block_window_max = gl.where(is_sink_block, 0, m_block_window_max)
     if IS_SPLIT_QO:
         if IS_LOCAL:
-            n_idx_max = (n_block + 1) * TILE_N
-            m_idx = n_idx_max + seqlen_q - seqlen_k
-            m_block_min_no_mask = gl.maximum(m_block_min, gl.cdiv(m_idx, TILE_M))
-            m_block_window_min = gl.maximum(m_block_window_min, m_block_min_no_mask)
-            win_blocks = gl.maximum(m_block_window_max - m_block_window_min, 0)
-            base = win_blocks // NUM_SPLITS
-            extra = win_blocks % NUM_SPLITS
-            win_off = gl.where(
-                split_idx < extra,
-                split_idx * (base + 1),
-                extra * (base + 1) + (split_idx - extra) * base,
-            )
-            win_cnt = gl.where(split_idx < extra, base + 1, base)
-            m_block_window_min = m_block_window_min + win_off
-            m_block_window_max = gl.minimum(m_block_window_min + win_cnt, m_block_window_max)
-            # First split keeps diagonal, others skip it
-            m_block_min = gl.where(split_idx == 0, m_block_min, m_block_max)
-            m_block_sink_max = gl.where(split_idx == 0, m_block_sink_max, 0)
-            m_block_sink_min = gl.where(split_idx == 0, m_block_sink_min, 0)
+            m_block_diag_min = gl.where(is_sink_block, m_block_sink_min, m_block_min)
+            m_block_diag_min = gl.minimum(m_block_diag_min, m_block_max)
+            m_block_window_min = gl.maximum(m_block_window_min, m_block_max)
+            num_diag_blocks = m_block_max - m_block_diag_min
+            num_window_blocks = gl.maximum(m_block_window_max - m_block_window_min, 0)
+            total_m_blocks = num_diag_blocks + num_window_blocks
+            base = total_m_blocks // NUM_SPLITS
+            extra = total_m_blocks % NUM_SPLITS
+            split_start = split_idx * base + gl.minimum(split_idx, extra)
+            split_end = split_start + base + (split_idx < extra).to(gl.int32)
+            m_block_min = m_block_diag_min + gl.minimum(split_start, num_diag_blocks)
+            m_block_max = m_block_diag_min + gl.minimum(split_end, num_diag_blocks)
+            m_block_window_max = m_block_window_min + gl.maximum(split_end - num_diag_blocks, 0)
+            m_block_window_min = m_block_window_min + gl.maximum(split_start - num_diag_blocks, 0)
+            m_block_sink_min = gl.where(is_sink_block, m_block_min, 0)
+            m_block_sink_max = gl.where(is_sink_block, gl.maximum(m_block_min, m_block_max - 1), 0)
+            m_block_min = gl.where(is_sink_block, m_block_sink_max, m_block_min)
         else:
             total_m_blocks = gl.maximum(m_block_max - m_block_min, 0)
             base = total_m_blocks // NUM_SPLITS
