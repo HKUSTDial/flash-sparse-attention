@@ -847,6 +847,7 @@ def _bwd_sm80_kernel(
     if IS_LOCAL:
         if block_sched.m_block_window_min < block_sched.m_block_window_max:
             # Synchronize to ensure all previous shared-memory reads are complete
+            async_copy.wait_group(0)
             gl.barrier()
 
             # Load Q
@@ -995,6 +996,7 @@ def _bwd_sm80_kernel(
 
         if block_sched.m_block_sink_min < block_sched.m_block_sink_max:
             # Synchronize to ensure all previous shared-memory reads are complete
+            async_copy.wait_group(0)
             gl.barrier()
 
             # Load Q
@@ -1072,12 +1074,12 @@ def _bwd_sm80_kernel(
                 # Toggle the q_stage for the next iteration
                 q_stage = 1 - q_stage
 
-    if not config.IS_SPLIT_QO:
+    if not config.IS_SPLIT_QO and config.QHEAD_PER_KVHEAD == 1:
         # Synchronize to ensure all previous shared-memory reads are complete
         gl.barrier()
 
     # Store dV
-    if config.IS_SPLIT_QO:
+    if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1:
         rdV = acc_dV
     else:
         sV.store(acc_dV.to(sV.dtype))
@@ -1086,7 +1088,7 @@ def _bwd_sm80_kernel(
     if not EVEN_N and not config.IS_SPLIT_QO:
         pdV = ptrs_sched.make_dv_predicate(config)
     gdV = ptrs_sched.make_dv_ptrs(config)
-    if QHEAD_PER_KVHEAD > 1:
+    if config.QHEAD_PER_KVHEAD > 1:
         gl.atomic_add(
             gdV, rdV, mask=pdV if not EVEN_N and not config.IS_SPLIT_QO else None, sem="relaxed"
         )
@@ -1097,7 +1099,7 @@ def _bwd_sm80_kernel(
     acc_dK = acc_dK * softmax_scale
 
     # Store dK
-    if config.IS_SPLIT_QO:
+    if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1:
         rdK = acc_dK
     else:
         sK.store(acc_dK.to(sK.dtype))
@@ -1106,7 +1108,7 @@ def _bwd_sm80_kernel(
     if not EVEN_N and not config.IS_SPLIT_QO:
         pdK = ptrs_sched.make_dk_predicate(config)
     gdK = ptrs_sched.make_dk_ptrs(config)
-    if QHEAD_PER_KVHEAD > 1:
+    if config.QHEAD_PER_KVHEAD > 1:
         gl.atomic_add(
             gdK, rdK, mask=pdK if not EVEN_N and not config.IS_SPLIT_QO else None, sem="relaxed"
         )
@@ -1189,8 +1191,12 @@ def _flash_attn_backward_sm80(
     seqlen_q_rounded = (seqlen_q + TILE_M - 1) // TILE_M * TILE_M
     seqlen_k_rounded = (seqlen_k + TILE_N - 1) // TILE_N * TILE_N
     dq = torch.empty_like(q, dtype=dout.dtype)
-    dk = torch.zeros_like(k, dtype=dout.dtype)
-    dv = torch.zeros_like(v, dtype=dout.dtype)
+    if not is_split_qo and qhead_per_kvhead > 1:
+        dk = torch.zeros_like(k, dtype=torch.float32)
+        dv = torch.zeros_like(v, dtype=torch.float32)
+    else:
+        dk = torch.zeros_like(k, dtype=dout.dtype)
+        dv = torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (batch_size, num_heads_q, seqlen_q_rounded),
         dtype=torch.float32,
@@ -1323,6 +1329,9 @@ def _flash_attn_backward_sm80(
             padded_tile_n=TILE_N,
             skip_checks=True,
         )
+    elif qhead_per_kvhead > 1:
+        dk = dk.to(dout.dtype)
+        dv = dv.to(dout.dtype)
 
     return dq, dk, dv
 
@@ -1413,8 +1422,12 @@ def _flash_attn_varlen_backward_sm80(
     total_q_rounded = (total_q + batch_size * TILE_M - 1) // TILE_M * TILE_M
     total_k_rounded = (total_k + batch_size * TILE_N - 1) // TILE_N * TILE_N
     dq = torch.empty_like(q, dtype=dout.dtype)
-    dk = torch.zeros_like(k, dtype=dout.dtype)
-    dv = torch.zeros_like(v, dtype=dout.dtype)
+    if not is_split_qo and qhead_per_kvhead > 1:
+        dk = torch.zeros_like(k, dtype=torch.float32)
+        dv = torch.zeros_like(v, dtype=torch.float32)
+    else:
+        dk = torch.zeros_like(k, dtype=dout.dtype)
+        dv = torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (num_heads_q, total_q_rounded),
         dtype=torch.float32,
@@ -1555,5 +1568,8 @@ def _flash_attn_varlen_backward_sm80(
             padded_tile_n=TILE_N,
             skip_checks=True,
         )
+    elif qhead_per_kvhead > 1:
+        dk = dk.to(dout.dtype)
+        dv = dv.to(dout.dtype)
 
     return dq, dk, dv
