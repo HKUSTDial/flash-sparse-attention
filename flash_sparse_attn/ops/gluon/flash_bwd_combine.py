@@ -57,9 +57,9 @@ def _bwd_combine_kernel(
     TILE_N: gl.constexpr,
     TILE_K: gl.constexpr,
     PADDED_TILE_N: gl.constexpr,
+    warp_size: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    warp_size: gl.constexpr = 32
     elements_per_thread: gl.constexpr = (TILE_N * TILE_K) // (warp_size * num_warps)
     threads_per_row: gl.constexpr = TILE_K // elements_per_thread
     rows_per_warp: gl.constexpr = warp_size // threads_per_row
@@ -272,6 +272,7 @@ def _flash_attn_bwd_combine(
         )
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     TILE_N = (
         tile_n
@@ -283,12 +284,14 @@ def _flash_attn_bwd_combine(
                 else (8 if TILE_K % 128 == 0 else (16 if TILE_K % 64 == 0 else 32)),
                 triton.next_power_of_2(seqlen_k),
             ),
-            triton.cdiv(32, TILE_K),
+            triton.cdiv(warp_size, TILE_K),
         )
     )
     PADDED_TILE_N = padded_tile_n if padded_tile_n is not None else TILE_N
     num_warps = (
-        num_threads // 32 if num_threads is not None else min(8, TILE_N, TILE_N * TILE_K // 32)
+        num_threads // warp_size
+        if num_threads is not None
+        else min(8, TILE_N, TILE_N * TILE_K // warp_size)
     )
 
     # Get the grid for the kernel launch
@@ -328,5 +331,6 @@ def _flash_attn_bwd_combine(
         TILE_N=TILE_N,
         TILE_K=TILE_K,
         PADDED_TILE_N=PADDED_TILE_N,
+        warp_size=warp_size,
         num_warps=num_warps,
     )

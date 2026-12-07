@@ -63,9 +63,9 @@ def _bwd_preprocess_kernel(
     TILE_M: gl.constexpr,
     TILE_K: gl.constexpr,
     PADDED_TILE_M: gl.constexpr,
+    warp_size: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    warp_size: gl.constexpr = 32
     element_bits: gl.constexpr = mOut.dtype.element_ty.primitive_bitwidth
     elements_per_thread: gl.constexpr = 128 // element_bits
     copy_atom_k: gl.constexpr = min(TILE_K, 1024 // element_bits)
@@ -342,10 +342,11 @@ def _flash_attn_bwd_preprocess(
         seqlen_q = max_seqlen_q if max_seqlen_q is not None else total_q
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     TILE_M = tile_m if tile_m is not None else 64
     PADDED_TILE_M = padded_tile_m if padded_tile_m is not None else TILE_M
-    num_warps = num_threads // 32 if num_threads is not None else 8
+    num_warps = num_threads // warp_size if num_threads is not None else 8
 
     # Get the grid for the kernel launch
     grid = get_bwd_preprocess_grid(
@@ -389,5 +390,6 @@ def _flash_attn_bwd_preprocess(
         TILE_M=TILE_M,
         TILE_K=TILE_K,
         PADDED_TILE_M=PADDED_TILE_M,
+        warp_size=warp_size,
         num_warps=num_warps,
     )

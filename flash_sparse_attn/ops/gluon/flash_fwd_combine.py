@@ -54,9 +54,9 @@ def _fwd_combine_kernel(
     EVEN_M: gl.constexpr,
     TILE_M: gl.constexpr,
     TILE_K: gl.constexpr,
+    warp_size: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    warp_size: gl.constexpr = 32
     elements_per_thread: gl.constexpr = (TILE_M * TILE_K) // (warp_size * num_warps)
     threads_per_row: gl.constexpr = TILE_K // elements_per_thread
     rows_per_warp: gl.constexpr = warp_size // threads_per_row
@@ -285,6 +285,7 @@ def _flash_attn_fwd_combine(
         )
 
     # Setup launch configuration
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     TILE_M = (
         tile_m
@@ -296,11 +297,13 @@ def _flash_attn_fwd_combine(
                 else (8 if TILE_K % 128 == 0 else (16 if TILE_K % 64 == 0 else 32)),
                 triton.next_power_of_2(seqlen_q),
             ),
-            triton.cdiv(32, TILE_K),
+            triton.cdiv(warp_size, TILE_K),
         )
     )
     num_warps = (
-        num_threads // 32 if num_threads is not None else min(8, TILE_M, TILE_M * TILE_K // 32)
+        num_threads // warp_size
+        if num_threads is not None
+        else min(8, TILE_M, TILE_M * TILE_K // warp_size)
     )
 
     # Get the grid for the kernel launch
@@ -337,5 +340,6 @@ def _flash_attn_fwd_combine(
         HAS_SEQUSED_Q=seqused_q is not None,
         TILE_M=TILE_M,
         TILE_K=TILE_K,
+        warp_size=warp_size,
         num_warps=num_warps,
     )
