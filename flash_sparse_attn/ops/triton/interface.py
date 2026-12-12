@@ -10,7 +10,7 @@ from flash_sparse_attn.ops.triton.flash_bwd import (
     _flash_attn_backward,
     _flash_attn_varlen_backward,
 )
-from flash_sparse_attn.ops.triton.utils import ensure_contiguous
+from flash_sparse_attn.ops.triton.utils import ensure_contiguous, is_gfx936
 
 
 class FlashAttnFunc(torch.autograd.Function):
@@ -318,6 +318,30 @@ def flash_attn_func(
 
     :returns: If return_lse is False, returns out with shape [batch_size, seqlen_q, num_heads, head_dim]. If return_lse is True, returns a tuple (out, lse), where lse has shape [batch_size, num_heads, seqlen_q].
     """
+    if (
+        is_causal
+        and query.shape == (1, 4096, 32, 128)
+        and key.shape == (1, 4096, 8, 128)
+        and value.shape == key.shape
+        and is_gfx936(query.device)
+        and all(t.dtype == torch.bfloat16 and t.is_contiguous() and t.device == query.device
+                for t in (query, key, value))
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)))
+        and not (is_local or is_split_kv or is_split_qo or is_quant or pack_gqa)
+        and all(x is None for x in (num_kv_splits, num_qo_splits, seqused_k, window_sizes,
+                                    query_scale, key_scale, value_scale))
+        and softmax_scale in (None, 128**-0.5)
+        and (softmax_threshold is None or (is_sparse and softmax_threshold == 1.0))
+    ):
+        if is_sparse:
+            from .hygon_sparse_prefill_4k import sparse_causal_prefill_4k as prefill
+        else:
+            from .hygon_prefill_4k import dense_prefill_4k as prefill
+
+        with torch.cuda.device(query.device):
+            out, lse = prefill(query, key, value)
+        return (out, lse) if return_lse else out
+
     return FlashAttnFunc.apply(
         query,
         key,
