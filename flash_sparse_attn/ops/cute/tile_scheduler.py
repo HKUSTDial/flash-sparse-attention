@@ -85,7 +85,7 @@ class SchedulerState(ParamsBase):
 class ClcSchedulerState(SchedulerState):
     """Owns the runtime state shared by CLC-capable tile schedulers.
 
-    `FlashAttentionForwardSm100` constructs this state because it owns the CLC
+    `FlashSparseAttentionForwardSm100` constructs this state because it owns the CLC
     response buffer, mbarrier storage, and launch geometry needed to initialize
     the hardware scheduler and async pipeline. Individual tile schedulers then
     consume this state and map the returned hardware work tiles into their own
@@ -145,7 +145,7 @@ class DynamicPersistentSchedulerState(SchedulerState):
 # claimed_x by C and optionally reverses M for LPT, while unsplit 1CTA grids use the
 # L2-swizzled static mapping. StaticPersistentTileScheduler takes num_block as a cluster
 # count, caps the grid at the SM count rounded down to whole clusters, and strides over work
-# by the launched cluster count. Varlen metadata units and the MLA contracts are separate;
+# by the launched cluster count. Varlen metadata units are separate;
 # the backward's is NOTE [SM100 backward work coordinates] below. Row mapping: NOTE [SM100
 # forward coordinate spaces] in flash_fwd_sm100.py.
 

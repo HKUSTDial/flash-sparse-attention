@@ -56,12 +56,9 @@ def _normalize_kwargs(forward_kwargs: Mapping[str, Any]) -> dict[str, Any]:
             "block_sparse_tensors",
             "aux_tensors",
             "aux_scalars",
-            "gather_kv_indices",
             "learnable_sink",
             # seqused_q leaves unused rows undefined; full-output checks would fail.
             "seqused_q",
-            # Absorbed MLA is outside this tuner's scope.
-            "qv",
         )
         if kwargs.get(name) is not None
     ]
@@ -226,14 +223,14 @@ def _compile_barrier(
 
 
 def compile_bucket(
-    config: FwdConfig, head_dim_v: int
+    config: FwdConfig, head_dim: int
 ) -> tuple[FwdConfig, tuple[int, int, int] | None]:
     """Deduplicate exact split counts that share main and combine codegen.
 
     Main kernels key on fwd_codegen_config; the combine kernel keys on its geometry.
     """
     combine = (
-        combine_kernel_geometry(head_dim_v, config.num_splits) if config.num_splits > 1 else None
+        combine_kernel_geometry(head_dim, config.num_splits) if config.num_splits > 1 else None
     )
     return fwd_codegen_config(config), combine
 

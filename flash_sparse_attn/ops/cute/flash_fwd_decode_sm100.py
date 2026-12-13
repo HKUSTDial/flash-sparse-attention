@@ -229,14 +229,10 @@ class _SwapABCore:
         dtype,
         score_mod=None,
         mask_mod=None,
-        is_local=False,
-        *,
-        head_dim_v,
     ):
         self.tile_hq = tile_hq
         self.tile_n = tile_n
         self.head_dim = head_dim
-        self.head_dim_v = head_dim_v
         self.dtype = dtype
         self.qk_acc_dtype = cutlass.Float32
         self.score_mod = score_mod
@@ -245,11 +241,9 @@ class _SwapABCore:
         assert self.mask_vec_size % 32 == 0 or 32 % self.mask_vec_size == 0, (
             "mask_mod __vec_size__ must divide 32 or be a multiple of 32"
         )
-        self.is_local = is_local
-        self.check_empty_rows = score_mod is not None or mask_mod is not None or is_local
+        self.check_empty_rows = score_mod is not None or mask_mod is not None
 
         assert head_dim > 0 and head_dim % 16 == 0
-        assert self.head_dim_v > 0 and self.head_dim_v % 16 == 0
         assert tile_hq in (1, 2, 4, 8, 16, 32)
         assert tile_n > 0 and tile_n % 128 == 0 and tile_n <= 256
 
@@ -308,14 +302,12 @@ class _SwapABCore:
         problem_size: Tuple[Int32, Int32, Int32, Int32],
         mQ: cute.Tensor,  # (batch, num_heads, head_dim), head_dim contiguous
         mK: cute.Tensor,  # (batch, seqlen_k, num_heads_kv, head_dim), head_dim contiguous
-        mV: cute.Tensor,  # (batch, seqlen_k, num_heads_kv, head_dim_v), last dim contiguous
-        mO_partial: cute.Tensor,  # (num_splits, batch, num_heads, head_dim_v)
+        mV: cute.Tensor,  # (batch, seqlen_k, num_heads_kv, head_dim), last dim contiguous
+        mO_partial: cute.Tensor,  # (num_splits, batch, num_heads, head_dim)
         mLSE_partial: cute.Tensor | None,  # (num_splits, batch, num_heads), natural log
         mSeqUsedK: cute.Tensor | None,  # (batch,) int32: KV tokens actually used per sequence
         softmax_scale: Float32,
         stream: cuda.CUstream,
-        window_size_left: Int32 | None = None,
-        window_size_right: Int32 | None = None,
         aux_data: AuxData = AuxData(),
         mPageTable: cute.Tensor | None = None,
         mCuSeqlensQ: cute.Tensor | None = None,
@@ -323,7 +315,6 @@ class _SwapABCore:
         tensormap_workspace: cute.Tensor | None = None,  # (num_ctas, 16) Int64 (ragged V only)
     ):
         hdim = self.head_dim
-        hdim_v = self.head_dim_v
         batch, num_heads, num_heads_kv, _ = problem_size
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(
             softmax_scale, self.score_mod
@@ -336,7 +327,7 @@ class _SwapABCore:
         # without a copy). The (kv head, batch) pair is one hierarchical mode, indexed by
         # bh_idx = batch_idx * num_heads_kv + kv_head_idx.
         # QK: K is operand A (M = tokens, K = head_dim), Q is operand B (N = query heads of this
-        # KV head). PV: V^T is operand A (M = head_dim_v, K = tokens).
+        # KV head). PV: V^T is operand A (M = head_dim, K = tokens).
         mK_qk = gemm_view(mK, [1, 3, 2, 0])  # (seqlen_k, d, (h_kv, b))
         mVt_pv = gemm_view(mV, [3, 1, 2, 0])  # (d_v, seqlen_k, (h_kv, b))
         gqa = (qhead_per_kvhead, num_heads_kv)
@@ -357,7 +348,7 @@ class _SwapABCore:
         assert tile_hq_mma % tile_hq == 0
         num_s_subtiles = cute.ceil_div(tile_n, tile_m)
         num_k_tiles = cute.ceil_div(hdim, tile_k)
-        num_d_tiles = cute.ceil_div(hdim_v, tile_m)
+        num_d_tiles = cute.ceil_div(hdim, tile_m)
         num_pv_k_tiles = cute.ceil_div(tile_n, tile_k)
         self.mma_tiler = (tile_m, tile_hq_mma, tile_k)
         self.subtile_counts = (num_s_subtiles, num_k_tiles, num_d_tiles, num_pv_k_tiles)
@@ -452,7 +443,7 @@ class _SwapABCore:
             tiled_mma_pv,
             cluster_shape_vmnk,
         )
-        # Bound dense V loads by seqused_k, as FlashAttentionForwardSm100 does: the load warp
+        # Bound dense V loads by seqused_k, as FlashSparseAttentionForwardSm100 does: the load warp
         # rewrites its CTA's copy of the V^T descriptor so tokens at or past the sequence end
         # arrive zero-filled. Masking P alone cannot keep unused NaN cache rows out of the PV
         # MMA (0 * NaN). Pages past seqlen_k already load from an out-of-range page.
@@ -481,7 +472,7 @@ class _SwapABCore:
             mO_partial.shape[0],
             problem_size[3],
             hdim,
-            hdim_v,
+            hdim,
             mQ.shape[0],
             tile_shape_mn=(tile_hq, tile_n),
             mCuSeqlensQ=mCuSeqlensQ,
@@ -515,8 +506,6 @@ class _SwapABCore:
             sVt_layout,
             sO_layout,
             sP_layout,
-            window_size_left,
-            window_size_right,
             aux_data,
             mPageTable,
             mCuSeqlensQ,
@@ -558,8 +547,6 @@ class _SwapABCore:
         sVt_layout: cute.ComposedLayout,
         sO_layout: cute.ComposedLayout,
         sP_layout: cute.ComposedLayout,
-        window_size_left: Int32 | None,
-        window_size_right: Int32 | None,
         aux_data: AuxData,
         mPageTable: cute.Tensor | None,
         mCuSeqlensQ: cute.Tensor | None,
@@ -612,8 +599,6 @@ class _SwapABCore:
                 sVt_layout,
                 sO_layout,
                 sP_layout,
-                window_size_left,
-                window_size_right,
                 aux_data,
                 mPageTable,
                 seqlen_info,
@@ -647,8 +632,6 @@ class _SwapABCore:
         sVt_layout: cute.ComposedLayout,
         sO_layout: cute.ComposedLayout,
         sP_layout: cute.ComposedLayout,
-        window_size_left: Int32 | None,
-        window_size_right: Int32 | None,
         aux_data: AuxData,
         mPageTable: cute.Tensor | None,
         seqlen_info: SeqlenInfoQK,
@@ -673,7 +656,6 @@ class _SwapABCore:
         wg_warp_idx = warp_idx % WARPS_PER_WG
 
         hdim = self.head_dim
-        hdim_v = self.head_dim_v
         _b, num_heads, num_heads_kv, _ = problem_size
         tile_n = self.tile_n
         tile_hq = self.tile_hq
@@ -686,10 +668,7 @@ class _SwapABCore:
             tile_m=1,
             tile_n=tile_n,
             is_causal=False,
-            is_local=self.is_local,
             is_split_kv=True,
-            window_size_left=window_size_left,
-            window_size_right=window_size_right,
             num_splits=num_splits,
             pack_split_idx=packed_splits,
         )
@@ -750,7 +729,7 @@ class _SwapABCore:
         thr_mma_qk = tiled_mma_qk.get_slice(0)
 
         # TMEM columns: S (4 stages x 2 sub-tiles of 128 tokens) from 0, L (one row-sum mailbox per
-        # softmax WG), then O (2 slots x ceil(head_dim_v / 128) tiles). These views address TMEM from
+        # softmax WG), then O (2 slots x ceil(head_dim / 128) tiles). These views address TMEM from
         # column 0 instead of the allocator's pointer, which holds only because the kernel allocates
         # every column: keep num_tmem_cols at the maximum.
         acc_shape = thr_mma_qk.partition_shape_C(mma_tiler[:2])
@@ -905,11 +884,11 @@ class _SwapABCore:
                 if lane_idx < tile_hq:
                     sRowSumWarp[wg_warp_idx, lane_idx] = Float32(0.0)
                 bar_sum_done.arrive()
-            for o_idx in cutlass.range(thread_id, hdim_v * tile_hq, NUM_WG * WG_SIZE):
-                head = o_idx // hdim_v
+            for o_idx in cutlass.range(thread_id, hdim * tile_hq, NUM_WG * WG_SIZE):
+                head = o_idx // hdim
                 if head < qhead_per_kvhead and q_row < num_q_rows:
                     global_head = (bh_idx % num_heads_kv) * qhead_per_kvhead + head
-                    mO_partial_raw[split_id, q_row, global_head, o_idx % hdim_v] = (
+                    mO_partial_raw[split_id, q_row, global_head, o_idx % hdim] = (
                         mO_partial_raw.element_type(0.0)
                     )
 
@@ -1018,7 +997,7 @@ class _SwapABCore:
                         if cutlass.const_expr(sk % (tile_m // tile_k) == 0):
                             v_unit, v_bh = v_units[sk // (tile_m // tile_k)]
                             gVt_blk = cute.zipped_divide(
-                                cute.local_tile(mV, (hdim_v, tile_m), (0, v_unit, v_bh)), kv_tiler
+                                cute.local_tile(mV, (hdim, tile_m), (0, v_unit, v_bh)), kv_tiler
                             )
                         gVt_sub = gVt_blk[(None, None), (None, sk % (tile_m // tile_k))]
                         tVsV, tVgV = cpasync.tma_partition(
@@ -1275,11 +1254,6 @@ class _SwapABCore:
                                     )
                                 value = scores_r[gi, sm]
                                 keep = cutlass.Boolean(True)
-                                if cutlass.const_expr(self.is_local):
-                                    if cutlass.const_expr(window_size_left is not None):
-                                        keep &= kv_idx >= seqlen_k - 1 - window_size_left
-                                    if cutlass.const_expr(window_size_right is not None):
-                                        keep &= kv_idx <= seqlen_k - 1 + window_size_right
                                 if cutlass.const_expr(self.mask_mod is not None):
                                     # Build fresh SSA values per score: a callback that indexes
                                     # (b[0]) an SSA value shared across dynamic regions fails IR
@@ -1372,7 +1346,7 @@ class _SwapABCore:
             if cutlass.const_expr(setmaxreg):
                 cute.arch.setmaxregister_increase(num_regs_correction)
 
-            # Correction WG. Thread t owns TMEM lane t (one head_dim_v row of O, all heads) and keeps one
+            # Correction WG. Thread t owns TMEM lane t (one head_dim row of O, all heads) and keeps one
             # row-sum accumulator per O slot.
             l_slot_shape = (*vec_layout.shape, self.num_stages_o)
             l_slot_stride = (*vec_layout.stride, vec_size)
@@ -1635,7 +1609,6 @@ class FlashAttentionForwardSm100SwapAB:
     def __init__(
         self,
         head_dim: int,
-        head_dim_v: Optional[int] = None,
         qhead_per_kvhead: int = 1,
         is_causal: bool = False,
         is_local: bool = False,
@@ -1657,12 +1630,11 @@ class FlashAttentionForwardSm100SwapAB:
         assert not paged_kv_non_tma and not has_tile_count_semaphore
         assert seqlen_k_per_split is None and q_subtile_factor == kv_subtile_factor == 1
         self.head_dim = head_dim
-        self.head_dim_v = head_dim if head_dim_v is None else head_dim_v
         # For one query at the end of seqused_k, causal and noncausal bounds agree.
         # pack_gqa does not alter the external tensor ABI: the core packs heads itself.
         self.is_split_kv = config.num_splits > 1
         self.is_varlen_q = is_varlen_q
-        self.is_local = is_local
+        assert not is_local, "SwapAB decode does not support local attention"
         self.score_mod = score_mod
         self.mask_mod = mask_mod
         self.tile_hq = config.tile_m
@@ -1682,8 +1654,6 @@ class FlashAttentionForwardSm100SwapAB:
         mSeqUsedQ: Optional[cute.Tensor] = None,
         mSeqUsedK: Optional[cute.Tensor] = None,
         mPageTable: Optional[cute.Tensor] = None,
-        window_size_left: Int32 | int | None = None,
-        window_size_right: Int32 | int | None = None,
         learnable_sink: Optional[cute.Tensor] = None,
         descale_tensors: Optional[DescaleTensors] = None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
@@ -1763,13 +1733,8 @@ class FlashAttentionForwardSm100SwapAB:
             mQ.element_type,
             score_mod=self.score_mod,
             mask_mod=self.mask_mod,
-            is_local=self.is_local,
-            head_dim_v=self.head_dim_v,
         )
         problem_size = (batch, num_heads, num_heads_kv, seqlen_k)
-        # Stock conventions carried through: window sizes as resolved by
-        # _resolve_causal_local_window (dynamic Int32 or None), AuxData(tensors, scalars) as
-        # converted by the interface (to_cute_aux_tensor / aux_scalar_metadata in the key).
         core(
             problem_size,
             mQ_core,
@@ -1780,8 +1745,6 @@ class FlashAttentionForwardSm100SwapAB:
             mSeqUsedK,
             softmax_scale,
             stream,
-            window_size_left,
-            window_size_right,
             aux_data,
             mPageTable,
             mCuSeqlensQ,
