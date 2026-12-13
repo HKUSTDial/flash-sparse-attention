@@ -11,33 +11,30 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
 from cutlass.cute.nvgpu import cpasync, warpgroup
-from cutlass.utils import LayoutEnum
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 from cutlass import pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from cutlass.base_dsl.arch import Arch
+from cutlass.cutlass_dsl import Arch
 
 from quack import copy_utils
 from quack import layout_utils
 from quack import sm90_utils
 
+from flash_sparse_attn.ops.cute.compat import LayoutEnum, SmemAllocator, TensorMapManager, TensorMapUpdateMode
 from flash_sparse_attn.ops.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_sparse_attn.ops.cute import utils
-from flash_sparse_attn.ops.cute.mask import AttentionMask
+from flash_sparse_attn.ops.cute import copy_utils as fa_copy_utils
+from flash_sparse_attn.ops.cute.mask import AttentionMask, StandardAttentionMask
 from flash_sparse_attn.ops.cute.softmax import Softmax, apply_score_mod_inner
 from flash_sparse_attn.ops.cute.seqlen_info import SeqlenInfoQK
-from flash_sparse_attn.ops.cute.block_info import BlockInfo
+from flash_sparse_attn.ops.cute.block_info import BlockInfo, StandardBlockInfo
 from flash_sparse_attn.ops.cute.block_sparsity import BlockSparseTensors
 from flash_sparse_attn.ops.cute.block_sparse_utils import (
     produce_block_sparse_loads,
     consume_block_sparse_loads,
 )
 from flash_sparse_attn.ops.cute import pipeline as pipeline_custom
-from flash_sparse_attn.ops.cute.pack_gqa import (
-    PackGQA,
-    pack_gqa_layout,
-    make_packgqa_tiled_tma_atom,
-)
+from flash_sparse_attn.ops.cute.pack_gqa import PackGQA, pack_gqa_layout, make_packgqa_tiled_tma_atom
 from flash_sparse_attn.ops.cute.paged_kv import PagedKVManager
 from flash_sparse_attn.ops.cute.named_barrier import NamedBarrierFwd
 from quack.cute_dsl_utils import ParamsBase
@@ -47,13 +44,11 @@ from flash_sparse_attn.ops.cute.tile_scheduler import (
     SingleTileLPTScheduler,
     SingleTileVarlenScheduler,
 )
-from cutlass.cute import FastDivmodDivisor
+from cutlass.cute import FastDivmodDivisorV2
 
-from flash_sparse_attn.ops.cute.flash_fwd import (
-    FlashAttentionForwardBase,
-    FlashSparseAttentionForwardBase,
-)
+from flash_sparse_attn.ops.cute.flash_fwd import FlashAttentionForwardBase, FlashSparseAttentionForwardBase
 from flash_sparse_attn.ops.cute.utils import AuxData
+from flash_sparse_attn.ops.cute.config import Sm90Registers
 
 
 # NOTE: only for sync
@@ -64,14 +59,16 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         intra_wg_overlap: bool = True,
         mma_pv_is_rs: bool = True,
         paged_kv_non_tma: bool = False,
+        registers: Sm90Registers,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
         self.mma_pv_is_rs = mma_pv_is_rs
         self.buffer_align_bytes = 1024
         self.use_tma_KV = not paged_kv_non_tma
-        assert self.use_tma_KV or not self.check_hdim_oob, (
+        assert self.use_tma_KV or not (self.check_hdim_oob or self.check_hdim_v_oob), (
             "Paged KV does not support irregular head dim"
         )
         self.cluster_shape_mn = (1, 1)
@@ -84,7 +81,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         )
         sK_layout_atom = sQ_layout_atom
         sV_layout_atom = warpgroup.make_smem_layout_atom(
-            sm90_utils_basic.get_smem_layout_atom(LayoutEnum.ROW_MAJOR, self.dtype, self.tile_hdim),
+            sm90_utils_basic.get_smem_layout_atom(
+                LayoutEnum.ROW_MAJOR, self.dtype, self.tile_hdimv
+            ),
             self.dtype,
         )
         sO_layout_atom = sV_layout_atom
@@ -103,8 +102,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tiled_mma_qk = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            warpgroup.OperandMajorMode.K,
-            warpgroup.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=(self.tile_m // 64, 1, 1),
             tiler_mn=(64, self.tile_n),
@@ -112,11 +111,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tiled_mma_pv = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            warpgroup.OperandMajorMode.K,
-            warpgroup.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.MN,
             Float32,
             atom_layout_mnk=(self.tile_m // 64, 1, 1),  # Might need (1, 2, 1) for hdim 512
-            tiler_mn=(64, self.tile_hdim),
+            tiler_mn=(64, self.tile_hdimv),
             a_source=warpgroup.OperandSource.RMEM
             if self.mma_pv_is_rs
             else warpgroup.OperandSource.SMEM,
@@ -181,6 +180,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         aux_data: AuxData = AuxData(),
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
         mCuTotalSplitsMBlocks: Optional[cute.Tensor] = None,
+        tensormap_workspace: Optional[
+            cute.Tensor
+        ] = None,  # (num_ctas, 16) Int64, one V descriptor per CTA
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -220,9 +222,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         self.num_producer_threads = 32
         self.num_Q_load_threads = self.num_threads_per_warp_group  # If not TMA_Q
         self.num_epilogue_threads = self.num_mma_threads
-        self.num_mma_regs, self.num_producer_regs = {1: (256, 56), 2: (240, 24), 3: (160, 32)}[
-            self.num_wg_mma
-        ]
         self.use_block_sparsity = cutlass.const_expr(blocksparse_tensors is not None)
 
         self.use_scheduler_barrier = (
@@ -234,10 +233,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             self.pack_gqa and self.tile_m % self.qhead_per_kvhead != 0
         )
         self.use_tma_O = self.use_tma_Q
-        # Producer needs more registers when doing cp.async Q or KV loads
-        if const_expr(self.num_wg_mma == 2 and (not self.use_tma_Q or not self.use_tma_KV)):
-            self.num_mma_regs, self.num_producer_regs = 224, 40
-        self.rescale_O_before_gemm = self.tile_hdim > 128 and self.intra_wg_overlap
+        self.rescale_O_before_gemm = self.tile_hdimv > 128 and self.intra_wg_overlap
         self._setup_attributes()
         # TODO: we prob don't need most of what's in _setup_attributes
         self.sQ_layout, self.sK_layout, self.sV_layout, self.sO_layout = [
@@ -245,8 +241,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             for mX, shape, stage in [
                 (mQ, (self.tile_m, self.tile_hdim), None),
                 (mK, (self.tile_n, self.tile_hdim), self.num_stages),
-                (mV, (self.tile_n, self.tile_hdim), self.num_stages),
-                (mO, (self.tile_m, self.tile_hdim), None),
+                (mV, (self.tile_n, self.tile_hdimv), self.num_stages),
+                (mO, (self.tile_m, self.tile_hdimv), None),
             ]
         ]
         self.sP_layout = None
@@ -255,6 +251,16 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 mV.element_type, LayoutEnum.ROW_MAJOR, (self.tile_m, self.tile_n)
             )
 
+        # Bound V loads by the logical sequence length (see below); decided here because the
+        # shared storage needs a descriptor slot for it.
+        self.ragged_tma_V = (
+            self.use_tma_KV
+            and mPageTable is None
+            and (mCuSeqlensK is not None or mSeqUsedK is not None)
+            and not (isinstance(mV.stride[0], int) and mV.stride[0] == 0)
+        )
+        if const_expr(self.ragged_tma_V):
+            assert tensormap_workspace is not None, "ragged V TMA loads need a tensormap workspace"
         SharedStorage = self._get_shared_storage_cls()
 
         mQ_og, mO_og = mQ, mO
@@ -292,6 +298,20 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             )
         tma_atom_K, tma_tensor_K = None, None
         tma_atom_V, tma_tensor_V = None, None
+        # Bound the V TMA load by the logical seqlen_k (cu_seqlens_k and/or seqused_k) so rows
+        # in [seqlen_k, tile_n) arrive zero-filled instead of as whatever the buffer holds. P is
+        # exactly zero there, but 0 * NaN = NaN in O = P @ V. K needs no bound: masked scores
+        # become -inf before exp. The descriptor is the load-safe form of
+        # flash_sparse_attn.ops.cute.copy_utils (quack's ptr_shift form is store-only, and its wraparound
+        # form needs rank <= 3, i.e. only the packed (t, d, h) layout); it covers both the packed
+        # and the dense (s, d, h, b) layout. Paged KV is excluded (finite rows past seqused_k in
+        # a page are a caller contract), as are broadcast (seq-stride 0) V views.
+        # The load warp rewrites its CTA's copy of the V descriptor per work tile with the
+        # sequence's row extent (tensormap.replace), so rows at or past seqlen_k are out of
+        # bounds for TMA and arrive zero-filled; a descriptor with a per-launch extent cannot
+        # do this (TMA prefetches past the footprint it is given, #3068).
+        mV_gmem = mV if const_expr(self.ragged_tma_V) else None
+        mV_tma = mV
         if const_expr(self.use_tma_KV):
             tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
                 gmem_tiled_copy_KV,
@@ -302,23 +322,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             )
             tma_atom_V, tma_tensor_V = cpasync.make_tiled_tma_atom(
                 gmem_tiled_copy_KV,
-                mV,
+                mV_tma,
                 cute.select(self.sV_layout, mode=[0, 1]),
-                (self.tile_n, self.tile_hdim),
+                (self.tile_n, self.tile_hdimv),
                 1,  # No mcast for now
             )
         tma_atom_O, tma_tensor_O = None, None
         if const_expr(self.use_tma_O):
             mO_tma = mO_og if const_expr(self.pack_gqa) else mO
             if const_expr(self.varlen_q):
-                mO_tma = copy_utils.create_ragged_tensor_for_tma(
-                    mO_tma, ragged_dim=0, ptr_shift=True
-                )
+                mO_tma = fa_copy_utils.create_ragged_tensor_for_tma_store(mO_tma, ragged_dim=0)
             tma_atom_O, tma_tensor_O = make_tiled_tma_atom_fn(
                 gmem_tiled_copy_O,
                 mO_tma,
                 self.sO_layout,
-                (self.tile_m, self.tile_hdim),  # No mcast
+                (self.tile_m, self.tile_hdimv),  # No mcast
             )
         if const_expr(mCuSeqlensQ is not None or mSeqUsedQ is not None):
             # TODO: dispatch to DynamicPersistentVarlenScheduler when appropriate
@@ -340,6 +358,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             if const_expr(mPageTable is None)
             else mK.shape[0] * mPageTable.shape[1],
             mQ.shape[1],
+            mV.shape[1],
             total_q=cute.size(mQ.shape[0])
             if const_expr(mCuSeqlensQ is not None)
             else cute.size(mQ.shape[0]) * cute.size(mQ.shape[3]),
@@ -360,14 +379,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         )
         window_size_left = Int32(window_size_left) if window_size_left is not None else None
         window_size_right = Int32(window_size_right) if window_size_right is not None else None
-        fastdiv_mods = utils.compute_fastdiv_mods(
-            mQ, mK, self.qhead_per_kvhead, self.pack_gqa, aux_data.tensors, mPageTable
-        )
-
         self.kernel(
             tma_tensor_Q if const_expr(self.use_tma_Q) else mQ,
             tma_tensor_K if const_expr(self.use_tma_KV) else mK,
             tma_tensor_V if const_expr(self.use_tma_KV) else mV,
+            mV_gmem,
+            tensormap_workspace if const_expr(self.ragged_tma_V) else None,
             tma_tensor_O if const_expr(self.use_tma_O) else mO,
             mLSE,
             mCuSeqlensQ,
@@ -400,7 +417,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             TileScheduler,
             SharedStorage,
             aux_data,
-            fastdiv_mods,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -414,6 +430,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mQ: cute.Tensor,
         mK: cute.Tensor,
         mV: cute.Tensor,
+        mV_gmem: Optional[cute.Tensor],  # gmem V behind tma_atom_V (ragged V only)
+        tensormap_workspace: Optional[cute.Tensor],  # (num_ctas, 16) Int64 (ragged V only)
         mO: cute.Tensor,
         mLSE: Optional[cute.Tensor],
         mCuSeqlensQ: Optional[cute.Tensor],
@@ -446,7 +464,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         TileScheduler: cutlass.Constexpr[Callable],
         SharedStorage: cutlass.Constexpr[Callable],
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=None,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         # Prefetch tma descriptor
@@ -455,7 +472,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 if const_expr(tma_atom is not None):
                     cpasync.prefetch_descriptor(tma_atom)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # Mbarrier / pipeline init
@@ -536,7 +553,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             sV = storage.sQ.get_tensor(
                 sV_layout.outer, swizzle=sV_layout.inner, dtype=mV.element_type
             )
-        # Transpose view of V to tensor with layout (head_dim, tile_n) for tiled mma
+        # Transpose view of V to tensor with layout (head_dim_v, tile_n) for tiled mma
         sVt = layout_utils.transpose_view(sV)
         sP = None
         if const_expr(sP_layout is not None):
@@ -544,7 +561,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # reuse sQ's data iterator
         sO = storage.sQ.get_tensor(sO_layout.outer, swizzle=sO_layout.inner, dtype=self.dtype)
 
-        block_info = BlockInfo(
+        block_info = StandardBlockInfo(
             self.tile_m,
             self.tile_n,
             self.is_causal,
@@ -572,10 +589,13 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 if blocksparse_tensors is not None
                 else None
             ),
-            # Don't need to pass in tile_mn because we won't access offset_padded
+            # Varlen sparse indexing uses num_n_blocks, so it needs the actual
+            # KV tile size even though this kernel does not use offset_padded.
+            tile_m=self.tile_m,
+            tile_n=self.tile_n,
         )
         AttentionMaskCls = partial(
-            AttentionMask,
+            StandardAttentionMask,
             self.tile_m,
             self.tile_n,
             window_size_left=window_size_left,
@@ -593,6 +613,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 mQ,
                 mK,
                 mV,
+                mV_gmem,
+                tensormap_workspace,
                 sQ,
                 sK,
                 sV,
@@ -642,7 +664,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 TileSchedulerCls,
                 blocksparse_tensors,
                 aux_data,
-                fastdiv_mods,
             )
 
     @cute.jit
@@ -651,6 +672,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mQ: cute.Tensor,
         mK: cute.Tensor,
         mV: cute.Tensor,
+        mV_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
         sQ: cute.Tensor,
         sK: cute.Tensor,
         sV: cute.Tensor,
@@ -663,7 +686,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         gmem_tiled_copy_Q: cute.TiledCopy,
         mPageTable: Optional[cute.Tensor],
         blocksparse_tensors: Optional[BlockSparseTensors],
-        block_info: BlockInfo,
+        block_info: StandardBlockInfo,
         SeqlenInfoCls: Callable,
         TileSchedulerCls: Callable,
     ):
@@ -681,12 +704,56 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             kv_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_stages
             )
+            tensormap_manager = None
+            tensormap_V_gmem = None
+            v_desc_ptr = None
+            if const_expr(self.ragged_tma_V):
+                tensormap_manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+                bidx, bidy, bidz = cute.arch.block_idx()
+                gdx, gdy, _ = cute.arch.grid_dim()
+                cta_linear_idx = bidx + bidy * gdx + bidz * gdx * gdy
+                if cta_linear_idx >= cute.size(tensormap_workspace, mode=[0]):
+                    # An undersized workspace would silently corrupt memory: fail loudly instead.
+                    cute.arch.inline_ptx("trap;", read_only_args=[])
+                tensormap_V_gmem = tensormap_manager.get_tensormap_ptr(
+                    tensormap_workspace[(cta_linear_idx, None)].iterator
+                )
+                v_desc_ptr = tensormap_manager.get_tensormap_ptr(
+                    tensormap_V_gmem, cute.AddressSpace.generic
+                )
+                tensormap_manager.init_tensormap_from_atom(tma_atom_V, tensormap_V_gmem, 0)
+                tensormap_manager.fence_tensormap_initialization()
+            # The V extent depends on the batch only: rewrite the descriptor when it changes.
+            v_desc_batch_idx = Int32(-1)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 # if work_tile.is_valid_tile:
                 m_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
+                if const_expr(self.ragged_tma_V):
+                    if batch_idx != v_desc_batch_idx:
+                        # Shrink the rows extent (mode 0) of V to this sequence's end: packed
+                        # layouts count absolute rows, dense layouts per-batch rows. Extents >= 1.
+                        v_desc_batch_idx = batch_idx
+                        v_rows_end = (
+                            seqlen.offset_k + seqlen.seqlen_k
+                            if const_expr(seqlen.has_cu_seqlens_k)
+                            else seqlen.seqlen_k
+                        )
+                        v_rows_end = cutlass.max(v_rows_end, 1)
+                        v_shape = list(mV_gmem.shape)
+                        v_shape[0] = v_rows_end
+                        mV_bounded = cute.make_tensor(
+                            mV_gmem.iterator, cute.make_layout(tuple(v_shape), stride=mV_gmem.stride)
+                        )
+                        tensormap_manager.update_tensormap(
+                            (mV_bounded,), (tma_atom_V,), (tensormap_V_gmem,), 0, (None,)
+                        )
+                        tensormap_manager.fence_tensormap_update(tensormap_V_gmem)
+                        cute.arch.inline_ptx(
+                            "prefetch.tensormap [{$r0}];", read_only_args=[tensormap_V_gmem.toint()]
+                        )
                 mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
                 head_idx_kv = (
                     head_idx // self.qhead_per_kvhead if const_expr(not self.pack_gqa) else head_idx
@@ -709,7 +776,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         mK_cur = mK[None, None, head_idx_kv, None]
                         mV_cur = mV[None, None, head_idx_kv, None]
                         gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (0, 0, None))
-                        gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdim), (0, 0, None))
+                        gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdimv), (0, 0, None))
                     else:
                         # Non-paged TMA
                         mK_cur = seqlen.offset_batch_K(mK, batch_idx, dim=3)[
@@ -719,14 +786,19 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                             None, None, head_idx_kv
                         ]
                         gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (None, 0))
-                        gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdim), (None, 0))
+                        gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdimv), (None, 0))
                     # TODO: mcast
                     tma_load_K_fn, _, _ = copy_utils.tma_get_copy_fn(
                         tma_atom_K, 0, cute.make_layout(1), gK, sK
                     )
                     tma_load_K_fn = copy_utils.tma_producer_copy_fn(tma_load_K_fn, pipeline_k)
                     tma_load_V_fn, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_V, 0, cute.make_layout(1), gV, sV
+                        tma_atom_V,
+                        0,
+                        cute.make_layout(1),
+                        gV,
+                        sV,
+                        **({"tma_desc_ptr": v_desc_ptr} if const_expr(self.ragged_tma_V) else {}),
                     )
                     tma_load_V_fn = copy_utils.tma_producer_copy_fn(tma_load_V_fn, pipeline_v)
                 else:
@@ -735,7 +807,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         mPageTable,
                         mK,
                         mV,
-                        FastDivmodDivisor(mK.shape[0]),
+                        FastDivmodDivisorV2(mK.shape[0]),
                         batch_idx,
                         head_idx_kv,
                         tidx,
@@ -743,9 +815,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         0,  # leftpad_k
                         self.tile_n,
                         self.tile_hdim,
+                        self.tile_hdimv,
                         self.num_threads_per_warp_group,
                         mK.element_type,
                         arch=self.arch.major * 10 + self.arch.minor,
+                        same_hdim_kv=self.same_hdim_kv,
                     )
 
                 load_K = partial(
@@ -771,19 +845,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         self.tile_m, self.tile_hdim, self.check_hdim_oob, self.qhead_per_kvhead
                     )
 
-                if const_expr(not self.use_block_sparsity):
-                    n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
-                    # if cute.arch.thread_idx()[0] == 0:
-                    #     cute.printf("m_block = %d, n_block_min: %d, n_block_max: %d", m_block, n_block_min, n_block_max)
-                    # Clamp n_block to 0 when n_block_max == 0 (can happen with causal
-                    # + pack_gqa when seqlen_k < tile_n). TMA handles n_block=-1
-                    # gracefully (fills zeros), but cp.async would crash on
-                    # out-of-bounds page table access.
-                    n_block = (
-                        n_block_max - 1
-                        if const_expr(self.use_tma_KV)
-                        else cutlass.max(n_block_max - 1, 0)
-                    )
+                n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
+                if const_expr(not self.use_block_sparsity) and n_block_min < n_block_max:
+                    n_block = n_block_max - 1
                     page_idx = (
                         mPageTable[batch_idx, n_block]
                         if const_expr(mPageTable is not None and self.use_tma_KV)
@@ -878,7 +942,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                                 block=n_block, producer_state=kv_producer_state, page_idx=page_idx
                             )
                             kv_producer_state.advance()
-                else:
+                elif const_expr(self.use_block_sparsity):
                     # Block sparsity: use TMA closures directly (not paged)
                     # Load Q on pipeline_q, separate from K/V pipeline
                     if const_expr(self.use_tma_Q):
@@ -963,15 +1027,13 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tidx: Int32,
         softmax_scale_log2: Float32,
         softmax_scale: Optional[Float32],
-        block_info: BlockInfo,
+        block_info: StandardBlockInfo,
         SeqlenInfoCls: Callable,
         AttentionMaskCls: Callable,
         TileSchedulerCls: Callable,
         blocksparse_tensors: Optional[BlockSparseTensors],
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=None,
     ):
-        aux_tensors = aux_data.tensors
         warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
         warp_group_thread_layout = cute.make_layout(
             self.num_wg_mma, stride=self.num_threads_per_warp_group
@@ -986,7 +1048,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             sm90_utils.gemm_zero_init, tiled_mma_qk, (self.tile_m, self.tile_n), tSrQ, tSrK
         )
         acc_O, tOrP, tOrVt = sm90_utils.partition_fragment_ABC(
-            wg_mma_pv, (self.tile_m, self.tile_hdim, self.tile_n), sP, sVt
+            wg_mma_pv, (self.tile_m, self.tile_hdimv, self.tile_n), sP, sVt
         )
         mma_pv_fn = partial(sm90_utils.gemm_w_idx, tiled_mma_pv, acc_O, tOrP, tOrVt)
 
@@ -1059,24 +1121,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             m_block, head_idx, batch_idx, _ = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
 
-            # Recompute fastdiv_mods if necessary for varlen with aux_tensors
-            recompute_fastdiv_mods_q = cutlass.const_expr(
-                aux_tensors is not None and (seqlen.has_cu_seqlens_q or seqlen.has_seqused_q)
-            )
-            recompute_fastdiv_mods_k = cutlass.const_expr(
-                aux_tensors is not None and (seqlen.has_cu_seqlens_k or seqlen.has_seqused_k)
-            )
-            if cutlass.const_expr(fastdiv_mods is not None):
-                seqlen_q_divmod, seqlen_k_divmod = fastdiv_mods
-                fastdiv_mods = (
-                    seqlen_q_divmod
-                    if not recompute_fastdiv_mods_q
-                    else FastDivmodDivisor(seqlen.seqlen_q),
-                    seqlen_k_divmod
-                    if not recompute_fastdiv_mods_k
-                    else FastDivmodDivisor(seqlen.seqlen_k),
-                )
-
             mask = AttentionMaskCls(seqlen)
             mask_fn = partial(
                 mask.apply_mask,
@@ -1087,7 +1131,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 mask_causal=self.is_causal,
                 mask_local=self.is_local,
                 aux_data=aux_data,
-                fastdiv_mods=fastdiv_mods,
             )
             score_mod_fn = None
             if const_expr(self.score_mod is not None):
@@ -1099,27 +1142,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     m_block,
                     softmax_scale=softmax_scale,
                     aux_data=aux_data,
-                    fastdiv_mods=fastdiv_mods,
                 )
             mma_one_n_block = partial(
                 mma_one_n_block_all, seqlen=seqlen, softmax=softmax, score_mod_fn=score_mod_fn
             )
             n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
-            pipeline_q.consumer_wait_w_index_phase(0, q_consumer_phase)
-            # For performance reason, we separate out two kinds of iterations:
-            # those that need masking on S, and those that don't.
-            # We need masking on S for the very last block when K and V has length not multiple of tile_n.
-            # We also need masking on S if it's causal, for the last several blocks.
-            # softmax.reset()  # Don't need reset as we explicitly call softmax w is_first=True
+            # Sparse always loads Q, even when the KV list is empty.
+            q_loaded = const_expr(self.use_block_sparsity) or n_block_min < n_block_max
+            if q_loaded:
+                pipeline_q.consumer_wait_w_index_phase(0, q_consumer_phase)
+                q_consumer_phase ^= 1
             O_should_accumulate = False
-
-            # ==========================================
-            # MAINLOOP
-            # ==========================================
-            if const_expr(not self.use_block_sparsity):
-                # ==========================================
-                # No block-sparsity (original path)
-                # ==========================================
+            if not q_loaded:
+                softmax.reset()
+                acc_O.fill(0.0)
+            elif const_expr(not self.use_block_sparsity):
                 # First iteration with seqlen masking
                 if const_expr(self.intra_wg_overlap):
                     kv_consumer_state = process_first_half_block(
@@ -1161,7 +1198,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         )
                         O_should_accumulate = True
                     n_block_max = cutlass.min(n_block_max, n_block_min_causal_local_mask)
-                # The remaining iterations have no masking
+                # Interior blocks need no causal/local masking, but custom mask_mod still applies.
                 n_block_min_before_local_mask = block_info.get_n_block_min_before_local_mask(
                     seqlen, m_block, n_block_min
                 )
@@ -1172,7 +1209,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         n_block=n_block_max - 1 - n_tile,
                         seqlen=seqlen,
                         mma_pv_fn=partial(mma_pv_fn, zero_init=not O_should_accumulate),
-                        mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False),
+                        mask_fn=partial(mask_fn, mask_mod=self.mask_mod, mask_seqlen=False)
+                        if const_expr(self.mask_mod is not None)
+                        else None,
                     )
                     O_should_accumulate = True
                 # Separate iterations with local masking on the left
@@ -1218,7 +1257,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     score_mod_fn,
                     O_should_accumulate,
                     self.mask_mod,
-                    fastdiv_mods,
                     self.intra_wg_overlap,
                     self.warp_scheduler_barrier_sync,
                     self.warp_scheduler_barrier_arrive,
@@ -1233,8 +1271,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 if not processed_any:
                     softmax.reset()
                     acc_O.fill(0.0)
-
-            q_consumer_phase ^= 1
 
             sink_val = None
             if const_expr(learnable_sink is not None):
@@ -1326,11 +1362,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
         # For RescaleOBeforeGemm: initialize acc_O
         if const_expr(self.rescale_O_before_gemm):
-            if const_expr(is_first_block):
-                acc_O.fill(0.0)
+            acc_O.fill(0.0)
             scores_scale.store(row_scale.load())
-        elif const_expr(not is_first_block):
-            softmax.rescale_O(acc_O, row_scale)
 
         return kv_consumer_state
 
@@ -1510,7 +1543,6 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         softmax_scale,
         seqlen,
         aux_data: AuxData = AuxData(),
-        fastdiv_mods=None,
     ):
         # Prepare index tensor
         cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
@@ -1527,9 +1559,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             self.score_vec_size,
             self.qk_acc_dtype,
             aux_data,
-            fastdiv_mods,
             seqlen_info=seqlen,
             constant_q_idx=None,
+            valid=seqlen.seqlen_k > 0
+            if const_expr(self.use_block_sparsity and aux_data.tensors is not None)
+            else True,
             qhead_per_kvhead=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
         )
 
@@ -1858,6 +1892,7 @@ class FlashSparseAttentionForwardSm90(FlashSparseAttentionForwardBase):
             if const_expr(mPageTable is None)
             else mK.shape[0] * mPageTable.shape[1],
             mQ.shape[1],
+            mV.shape[1],  # headdim_v
             total_q=cute.size(mQ.shape[0])
             if const_expr(mCuSeqlensQ is not None)
             else cute.size(mQ.shape[0]) * cute.size(mQ.shape[3]),
@@ -1971,7 +2006,7 @@ class FlashSparseAttentionForwardSm90(FlashSparseAttentionForwardBase):
                 if const_expr(tma_atom is not None):
                     cpasync.prefetch_descriptor(tma_atom)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # Mbarrier / pipeline init
@@ -2279,7 +2314,7 @@ class FlashSparseAttentionForwardSm90(FlashSparseAttentionForwardBase):
                         mPageTable,
                         mK,
                         mV,
-                        FastDivmodDivisor(mK.shape[0]),
+                        FastDivmodDivisorV2(mK.shape[0]),
                         batch_idx,
                         head_idx_kv,
                         tidx,
@@ -2287,9 +2322,11 @@ class FlashSparseAttentionForwardSm90(FlashSparseAttentionForwardBase):
                         0,  # leftpad_k
                         self.tile_n,
                         self.tile_hdim,
+                        self.tile_hdim,
                         self.num_threads_per_warp_group,
                         mK.element_type,
                         arch=self.arch.major * 10 + self.arch.minor,
+                        same_hdim_kv=True,
                     )
 
                 load_K = partial(
@@ -2835,10 +2872,10 @@ class FlashSparseAttentionForwardSm90(FlashSparseAttentionForwardBase):
                 fastdiv_mods = (
                     seqlen_q_divmod
                     if not recompute_fastdiv_mods_q
-                    else FastDivmodDivisor(seqlen.seqlen_q),
+                    else FastDivmodDivisorV2(seqlen.seqlen_q),
                     seqlen_k_divmod
                     if not recompute_fastdiv_mods_k
-                    else FastDivmodDivisor(seqlen.seqlen_k),
+                    else FastDivmodDivisorV2(seqlen.seqlen_k),
                 )
 
             mask = AttentionMaskCls(seqlen)
