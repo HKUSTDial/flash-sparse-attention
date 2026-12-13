@@ -894,7 +894,6 @@ class AttentionMask:
         check_q_boundary: bool = False,
         r2p: bool = True,
         rBitmask: Optional[cute.Tensor] = None,
-        window_sizes=None,
     ) -> None:
         assert not (mask_causal and mask_local), "mask_causal and mask_local cannot be both True"
         acc_shape = (self.tile_m, self.tile_n)
@@ -909,19 +908,18 @@ class AttentionMask:
             n_block = 0
         seqlenk_col_limit = self.seqlen_k - n_block * self.tile_n
 
-        if const_expr(window_sizes is not None):
-            sink, left, gap, near = window_sizes
+        if const_expr(mask_local):
             row = (m_block * self.tile_m + tScS_t2r[0][0]) // self.qhead_per_kvhead_packgqa
             col = n_block * self.tile_n
             end = row + self.seqlen_k - self.seqlen_q + 1 - col
-            band_end = end - near - gap
+            band_end = end - self.window_size_near - self.window_size_right
             # A physical KV block can intersect all three windows. Mask their union once.
             mask_r2p_lambda(
                 acc_S,
                 lambda s: r2p_bitmask_below(cutlass.min(end, seqlenk_col_limit), s) & (
-                    r2p_bitmask_below(sink - col, s)
-                    | r2p_bitmask_above(end - near, s)
-                    | (r2p_bitmask_above(band_end - left, s) & r2p_bitmask_below(band_end, s))
+                    r2p_bitmask_below(self.window_size_sink - col, s)
+                    | r2p_bitmask_above(end - self.window_size_near, s)
+                    | (r2p_bitmask_above(band_end - self.window_size_left, s) & r2p_bitmask_below(band_end, s))
                 ),
                 rank1=True,
             )
@@ -989,68 +987,24 @@ class AttentionMask:
                     check_q_boundary,
                 )
 
-        else:  # Causal or local
+        else:  # Causal
             causal_row_offset = self.seqlen_k - n_block * self.tile_n - self.seqlen_q
             row_idx = tScS_t2r[0][0] + m_block * self.tile_m
             if const_expr(self.qhead_per_kvhead_packgqa != 1):
                 row_idx = row_idx // self.qhead_per_kvhead_packgqa
-            if const_expr(mask_causal):
-                col_limit_right = row_idx + causal_row_offset + 1
-                if const_expr(mask_seqlen):
-                    col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
-                # if cute.arch.thread_idx()[0] % 32 == 0:
-                #     cute.printf("tidx = %d, tidx tmem = %d, row_idx = %d, col_limit_right = %d, causal_row_offset = %d\n", cute.arch.thread_idx()[0], thr_tmem_load.thr_idx, row_idx, col_limit_right, causal_row_offset)
-                ncol = const_expr(cute.size(tScS_t2r.shape))
-                if const_expr(not r2p):
-                    for i in cutlass.range(ncol, unroll_full=True):
-                        acc_S[i] = -Float32.inf if tScS_t2r[i][1] >= col_limit_right else acc_S[i]
-                else:
-                    mask_r2p_lambda(
-                        acc_S,
-                        lambda s: r2p_bitmask_below(col_limit_right, s),
-                        rank1=True,
-                    )
+            col_limit_right = row_idx + causal_row_offset + 1
+            if const_expr(mask_seqlen):
+                col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
+            ncol = const_expr(cute.size(tScS_t2r.shape))
+            if const_expr(not r2p):
+                for i in cutlass.range(ncol, unroll_full=True):
+                    acc_S[i] = -Float32.inf if tScS_t2r[i][1] >= col_limit_right else acc_S[i]
             else:
-                local_row_offset_right = (
-                    causal_row_offset + 1 + self.window_size_right
-                    if const_expr(self.window_size_right is not None)
-                    else None
+                mask_r2p_lambda(
+                    acc_S,
+                    lambda s: r2p_bitmask_below(col_limit_right, s),
+                    rank1=True,
                 )
-                local_row_offset_left = (
-                    causal_row_offset - self.window_size_left
-                    if const_expr(self.window_size_left is not None)
-                    else None
-                )
-                if const_expr(self.window_size_right is not None):
-                    col_limit_right = row_idx + local_row_offset_right
-                else:
-                    col_limit_right = self.tile_n
-                if const_expr(mask_seqlen):
-                    col_limit_right = cutlass.min(col_limit_right, seqlenk_col_limit)
-                col_limit_left = (
-                    row_idx + local_row_offset_left
-                    if const_expr(self.window_size_left is not None)
-                    else 0
-                )
-                if const_expr(not r2p):
-                    # if cute.arch.thread_idx()[0] == 0 or cute.arch.thread_idx()[0] == 128: cute.printf("m_block = {}, n_block = {}, row_idx = {}, causal_row_offset = {}, col_limit_right = {}, col_limit_left = {}", m_block, n_block, row_idx, causal_row_offset, col_limit_right, col_limit_left)
-                    for i in cutlass.range(cute.size(tScS_t2r.shape), unroll_full=True):
-                        col_idx = tScS_t2r[i][1]
-                        acc_S[i] = (
-                            -Float32.inf
-                            if col_idx >= col_limit_right or col_idx < col_limit_left
-                            else acc_S[i]
-                        )
-                else:
-                    # Dual-bound R2P masking for SM100.
-                    # Masks elements where: NOT (col_limit_left <= col < col_limit_right)
-
-                    def mask_gen_fn(s: int) -> Uint32:
-                        return r2p_bitmask_below(col_limit_right, s) & r2p_bitmask_above(
-                            col_limit_left, s
-                        )
-
-                    mask_r2p_lambda(acc_S, mask_gen_fn, rank1=True)
 
     @cute.jit
     def apply_mask_sm100_transposed(
@@ -1176,67 +1130,38 @@ class AttentionMask:
             thr_row_offset = tScS_t2r[0][ROW]
             seqlenq_row_limit = self.seqlen_q * g - m_block * self.tile_m - thr_row_offset
             causal_offset = seqlenq_row_limit - seqlenk_col_limit * g
-            if const_expr(mask_causal):
-                # tidx = cute.arch.thread_idx()[0] % 256
-                # if tidx < 32:
-                #     cute.printf("tidx = {}, {} {}, {} {}", tidx, tScS_t2r[0][0], tScS_t2r[0][1], tScS_t2r[1][0], tScS_t2r[1][1])
+            if const_expr(mask_local):
+                # K @ Q.T: each thread owns a fixed key and interleaved runs of query rows.
+                num_rep = cute.size(tScS_t2r, mode=[0])
+                near_end = causal_offset + self.window_size_near * g
+                band_start = near_end + self.window_size_right * g
+                band_end = band_start + self.window_size_left * g
+                is_sink = n_block * self.tile_n + thr_col_offset < self.window_size_sink
+                first = row_to_r2p_idx(causal_offset, num_rep, 2)
+                last = row_to_r2p_idx(seqlenq_row_limit, num_rep, 2) if seqlenk_col_limit > 0 else 0
+                near = last if is_sink else row_to_r2p_idx(near_end, num_rep, 2)
+                start = row_to_r2p_idx(band_start, num_rep, 2)
+                end = row_to_r2p_idx(band_end, num_rep, 2)
+                mask_r2p_lambda(
+                    acc_S,
+                    lambda s: r2p_bitmask_above(first, s) & r2p_bitmask_below(last, s) & (
+                        r2p_bitmask_below(near, s)
+                        | (r2p_bitmask_above(start, s) & r2p_bitmask_below(end, s))
+                    ),
+                    rank1=True,
+                )
+            else:
                 row_limit_top = causal_offset
                 if const_expr(mask_seqlen):
                     # If col is beyond the column limit, we want to mask out the entire
                     # column, by setting row limit to be self.tile_m.
                     if seqlenk_col_limit <= 0:
                         row_limit_top = self.tile_m
-                r2p = True
-                if const_expr(not r2p):
-                    for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
-                        acc_S[i] = (
-                            -cutlass.Float32.inf if t0ScS_t2r[i][ROW] < row_limit_top else acc_S[i]
-                        )
-                else:
-                    num_rep = cute.size(tScS_t2r, mode=[0])  # 16 or 32
-                    num_wg = 2
-                    row_limit = row_to_r2p_idx(row_limit_top, num_rep, num_wg)
-                    mask_r2p_lambda(
-                        acc_S,
-                        lambda s: r2p_bitmask_above(row_limit, s),
-                        rank1=True,
-                    )
-            else:
-                if const_expr(self.window_size_right is not None):
-                    row_limit_top = causal_offset - self.window_size_right * g
-                else:
-                    row_limit_top = 0
-                if const_expr(self.window_size_left is not None):
-                    # last allowed packed row of the window's last position
-                    row_limit_bot = causal_offset + self.window_size_left * g + (g - 1)
-                if const_expr(mask_seqlen):
-                    if seqlenk_col_limit <= 0:
-                        row_limit_top = self.tile_m
-                r2p = True
-                if const_expr(not r2p):
-                    for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
-                        row_idx = t0ScS_t2r[i][ROW]
-                        local_mask = row_idx < row_limit_top
-                        if const_expr(self.window_size_left is not None):
-                            local_mask |= row_idx > row_limit_bot
-                        acc_S[i] = -cutlass.Float32.inf if local_mask else acc_S[i]
-                else:
-
-                    def mask_gen_fn(s: int) -> Uint32:
-                        num_rep = cute.size(tScS_t2r, mode=[0])
-                        num_wg = 2
-
-                        row_limit = row_to_r2p_idx(row_limit_top, num_rep, num_wg)
-                        mask = r2p_bitmask_above(row_limit, s)
-
-                        if const_expr(self.window_size_left is not None):
-                            row_limit_bottom = row_to_r2p_idx(row_limit_bot + 1, num_rep, num_wg)
-                            mask = mask & r2p_bitmask_below(row_limit_bottom, s)
-
-                        return mask
-
-                    mask_r2p_lambda(
-                        acc_S,
-                        mask_gen_fn,
-                        rank1=True,
-                    )
+                num_rep = cute.size(tScS_t2r, mode=[0])  # 16 or 32
+                num_wg = 2
+                row_limit = row_to_r2p_idx(row_limit_top, num_rep, num_wg)
+                mask_r2p_lambda(
+                    acc_S,
+                    lambda s: r2p_bitmask_above(row_limit, s),
+                    rank1=True,
+                )

@@ -80,60 +80,6 @@ def block_sum(val: Float32, sScratch: cute.Tensor, num_threads: cutlass.Constexp
     return total
 
 
-class DSinkReduceKernel:
-    """Standalone dsink reduction for backward passes without a dQ postprocess kernel.
-
-    One CTA per Q head sums `dsink_row_term` over the (rows, nheads) dpsum/lse views. The
-    dense backward instead folds the same reduction into `FlashAttentionBackwardPostprocess`.
-    """
-
-    num_threads = 256
-
-    @cute.jit
-    def __call__(
-        self,
-        mDpsum: cute.Tensor,  # (rows, nheads)
-        mLSE: cute.Tensor,  # (rows, nheads)
-        mLearnableSink: cute.Tensor,  # (nheads,)
-        mDSink: cute.Tensor,  # (nheads,)
-        # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
-        stream: cuda.CUstream = None,
-    ):
-        self.kernel(mDpsum, mLSE, mLearnableSink, mDSink).launch(
-            grid=[mLearnableSink.shape[0], 1, 1],
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        mDpsum: cute.Tensor,
-        mLSE: cute.Tensor,
-        mLearnableSink: cute.Tensor,
-        mDSink: cute.Tensor,
-    ):
-        num_warps = self.num_threads // cute.arch.WARP_SIZE
-        sReduce = SmemAllocator().allocate_tensor(
-            Float32, cute.make_layout(num_warps), byte_alignment=4
-        )
-        head_idx = cute.arch.block_idx()[0]
-        tidx = cute.arch.thread_idx()[0]
-        sink_val = Float32(mLearnableSink[head_idx])
-
-        sink_sum = Float32(0.0)
-        row = tidx
-        while row < mDpsum.shape[0]:
-            sink_sum += dsink_row_term(
-                sink_val, Float32(mLSE[row, head_idx]), Float32(mDpsum[row, head_idx])
-            )
-            row += self.num_threads
-
-        sink_sum = block_sum(sink_sum, sReduce, self.num_threads)
-        if tidx == 0:
-            mDSink[head_idx] = sink_sum.to(mDSink.element_type)
-
-
 class FlashAttentionBackwardPostprocess:
     def __init__(
         self,

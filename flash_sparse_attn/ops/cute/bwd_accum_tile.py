@@ -5,7 +5,7 @@ dQ, and dK / dV for GQA, are accumulated with bulk reduce-adds into flat fp32 bu
 rows * hdim values per tile, in whatever order the epilogue streams them out of TMEM, and
 FlashAttentionBackwardPostprocess converts them to the output dtype. `accum_tile_layout` is the
 one description of that order: the writer derives its addresses from it (or checks its copies
-against it, see FlashAttentionBackwardSm100._check_accum_tile_orders) and the postprocess reads
+against it, see FlashSparseAttentionBackwardSm100._check_accum_tile_orders) and the postprocess reads
 the tile through it. The order is part of the postprocess's compile key.
 """
 
