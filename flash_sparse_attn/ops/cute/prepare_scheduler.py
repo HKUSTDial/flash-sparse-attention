@@ -8,26 +8,69 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, const_expr, Float32
-from cutlass.cute import FastDivmodDivisor
+from cutlass.cute import FastDivmodDivisorV2
+from cutlass.cutlass_dsl import Arch, BaseDSL
+from flash_sparse_attn.ops.cute.compat import SmemAllocator
 import flash_sparse_attn.ops.cute.utils as utils
 
 
 class SchedulerMetadataTensorsTorch(NamedTuple):
-    """Class to store scheduler metadata for varlen"""
+    """Class to store scheduler metadata for varlen.
+
+    Every field is optional. ``SchedulerMetadataTensorsTorch(tile_count_semaphore=sem)`` with a
+    zeroed int32[1] selects DynamicPersistentVarlenScheduler on SM100; the kernel resets ``sem`` at
+    exit, so a caller can keep one per stream and reuse it for launches ordered on that stream.
+    """
 
     # tensors of shape (batch)
-    num_m_blocks_ptr: Optional[torch.Tensor]
-    num_splits_dynamic_ptr: Optional[torch.Tensor]
-    virtual_batch_idx_ptr: Optional[torch.Tensor]
-    num_nheads_in_l2_ptr: Optional[torch.Tensor]
+    num_m_blocks_ptr: Optional[torch.Tensor] = None
+    num_splits_dynamic_ptr: Optional[torch.Tensor] = None
+    virtual_batch_idx_ptr: Optional[torch.Tensor] = None
+    num_nheads_in_l2_ptr: Optional[torch.Tensor] = None
     # tensor of shape (1)
-    tile_count_semaphore: Optional[torch.Tensor]
+    tile_count_semaphore: Optional[torch.Tensor] = None
     # tensors of shape (batch + 1)
     # cu_total_m_blocks[b+1] = sum_{i<=b} num_m_blocks[i]
     # cu_total_splits_m_blocks[b+1] = sum_{i<=b} num_m_blocks[i] * num_splits_dynamic[i]
     cu_total_m_blocks: Optional[torch.Tensor] = None
     cu_total_splits_m_blocks: Optional[torch.Tensor] = None
     blocks_to_batch_idx: Optional[torch.Tensor] = None
+
+
+@cute.jit
+def num_splits_for_sequence(
+    num_n_blocks: Int32,
+    total_blocks: Int32,
+    num_sm: Int32 | int,
+    nheads_computed: int | Int32,
+    num_splits_static: Int32,
+    zfill_padded_output: cutlass.Constexpr[bool] = False,
+    ctas_per_sm: cutlass.Constexpr[int] = 1,
+    min_blocks_floor: cutlass.Constexpr = None,
+) -> Int32:
+    """Split count of one sequence with num_n_blocks KV blocks, at most num_splits_static.
+
+    total_blocks sums num_m_blocks * num_n_blocks over the batch; each of its nheads_computed
+    heads is a tile. The one-wave rule gives each split blocks_per_sm blocks, so the batch fills
+    about ctas_per_sm * num_sm / sm_margin CTAs. min_blocks_floor = (low_ctas, min_blocks) raises
+    blocks_per_sm to min(ceil(tiles / low_ctas), min_blocks): small batches then aim at low_ctas
+    CTAs, and splits keep at least min_blocks blocks until the batch fills the one-wave target.
+    """
+    sm_margin = max(Float32(num_sm) / 128 + 0.001, 1.1)  # e.g. 148/128 = 1.15625
+    target_ctas = Float32(num_sm) * ctas_per_sm
+    blocks_per_sm = cutlass.max(
+        Int32((Float32(total_blocks) * sm_margin * Float32(nheads_computed) / target_ctas)),
+        Int32(1),
+    )
+    # blocks_per_sm = cute.ceil_div(total_blocks * nheads_computed, num_sm)
+    if const_expr(min_blocks_floor is not None):
+        low_ctas, min_blocks = min_blocks_floor
+        floor = cute.ceil_div(total_blocks * nheads_computed, low_ctas)
+        blocks_per_sm = cutlass.max(blocks_per_sm, cutlass.min(floor, Int32(min_blocks)))
+    num_splits_dynamic = cutlass.min(cute.ceil_div(num_n_blocks, blocks_per_sm), num_splits_static)
+    if const_expr(zfill_padded_output):
+        num_splits_dynamic = cutlass.max(num_splits_dynamic, Int32(1))
+    return num_splits_dynamic
 
 
 class FlashPrepareScheduler:
@@ -39,10 +82,13 @@ class FlashPrepareScheduler:
         nheads: int,
         nheads_kv: int,
         headdim: int,
+        headdim_v: Optional[int] = None,
         is_causal: bool = False,
         packgqa: bool = False,
         sort: bool = False,
         zfill_padded_output: bool = False,
+        ctas_per_sm: int = 1,
+        min_blocks_floor: Optional[Tuple[int, int]] = None,
     ):
         self.num_warps = num_warps
         self.is_causal = is_causal
@@ -53,9 +99,14 @@ class FlashPrepareScheduler:
         self.tile_m = tile_m
         self.tile_n = tile_n
         self.d = headdim
+        self.dv = headdim_v if headdim_v is not None else headdim
         self.k_num_batch_per_warp = 31
         self.k_smem_size = 1
         self.zfill_padded_output = zfill_padded_output
+        # Split-rule options of num_splits_for_sequence; the defaults are the one-wave rule.
+        self.ctas_per_sm = ctas_per_sm
+        self.min_blocks_floor = min_blocks_floor
+        self.use_pdl = BaseDSL._get_dsl().get_arch_enum() >= Arch.sm_90a
 
         # for pack gqa, query heads per kv head is combined with seqlen_q
         self.nheads_computed = nheads if not self.packgqa else nheads_kv
@@ -73,7 +124,7 @@ class FlashPrepareScheduler:
         )
         self.size_l2 = (32 * 1024 * 1024) // self.size_l2_divisor
         element_size = 2
-        self.size_one_kvblock = self.tile_n * (self.d * 2) * element_size
+        self.size_one_kvblock = self.tile_n * (self.d + self.dv) * element_size
         self.max_kvblocks_in_l2 = (
             self.size_l2 + self.size_one_kvblock - 1
         ) // self.size_one_kvblock
@@ -103,10 +154,11 @@ class FlashPrepareScheduler:
         virtual_batch_idx_ptr: Optional[cute.Tensor],
         num_nheads_in_l2_ptr: Optional[cute.Tensor],
         n_blocks_per_split: Optional[int],  # overrides heuristic
+        decode_window_left: Optional[int],
         stream: cuda.CUstream,
     ):
-        tile_m_divmod = FastDivmodDivisor(self.tile_m)
-        tile_n_divmod = FastDivmodDivisor(self.tile_n)
+        tile_m_divmod = FastDivmodDivisorV2(self.tile_m)
+        tile_n_divmod = FastDivmodDivisorV2(self.tile_n)
 
         @cute.struct
         class SharedStorage:
@@ -141,6 +193,7 @@ class FlashPrepareScheduler:
             virtual_batch_idx_ptr,
             num_nheads_in_l2_ptr,
             n_blocks_per_split,
+            decode_window_left,
         ).launch(
             grid=grid,
             block=block,
@@ -163,22 +216,27 @@ class FlashPrepareScheduler:
         num_batch: Int32,
         num_sm: Int32,
         num_splits_static: Int32,
-        tile_m_divmod: FastDivmodDivisor,
-        tile_n_divmod: FastDivmodDivisor,
+        tile_m_divmod: FastDivmodDivisorV2,
+        tile_n_divmod: FastDivmodDivisorV2,
         tile_count_semaphore: Optional[cute.Tensor],
         num_m_blocks_ptr: Optional[cute.Tensor],
         num_splits_dynamic_ptr: Optional[cute.Tensor],
         virtual_batch_idx_ptr: Optional[cute.Tensor],
         num_nheads_in_l2_ptr: Optional[cute.Tensor],
         n_blocks_per_split: Optional[Int32],
+        decode_window_left: Optional[Int32],
     ):
         bidx, _, _ = cute.arch.block_idx()
+        # Let a PDL-launched consumer (SwapAB) start while this kernel runs; it waits for the
+        # results. A no-op when the next grid is not PDL-launched.
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
         tidx, _, _ = cute.arch.thread_idx()
         grid_dimx, _, _ = cute.arch.grid_dim()
         warp_idx = cute.arch.warp_idx()
         lane_idx = cute.arch.lane_idx()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         total_blocks_smem = storage.total_blocks_smem.get_tensor((1,))
 
@@ -215,6 +273,7 @@ class FlashPrepareScheduler:
             mLeftPadK,
             tile_n_divmod,
             num_batch,
+            decode_window_left,
         )
 
         num_splits_dynamic = Int32(1)
@@ -239,24 +298,16 @@ class FlashPrepareScheduler:
 
                 total_blocks = total_blocks_smem[0]
 
-                sm_margin = max(Float32(num_sm) / 128 + 0.001, 1.1)  # e.g. 148/128 = 1.15625
-                blocks_per_sm = cutlass.max(
-                    Int32(
-                        (
-                            Float32(total_blocks)
-                            * sm_margin
-                            * Float32(self.nheads_computed)
-                            / Float32(num_sm)
-                        )
-                    ),
-                    Int32(1),
+                num_splits_dynamic = num_splits_for_sequence(
+                    num_n_blocks,
+                    total_blocks,
+                    num_sm,
+                    self.nheads_computed,
+                    num_splits_static,
+                    zfill_padded_output=self.zfill_padded_output,
+                    ctas_per_sm=self.ctas_per_sm,
+                    min_blocks_floor=self.min_blocks_floor,
                 )
-                # blocks_per_sm = cute.ceil_div(total_blocks * self.nheads_computed, num_sm)
-                num_splits_dynamic = cutlass.min(
-                    cute.ceil_div(num_n_blocks, blocks_per_sm), num_splits_static
-                )
-                if const_expr(self.zfill_padded_output):
-                    num_splits_dynamic = cutlass.max(num_splits_dynamic, Int32(1))
                 if num_splits_dynamic > 0:
                     num_n_blocks = cute.ceil_div(num_n_blocks, num_splits_dynamic)
 
@@ -281,7 +332,7 @@ class FlashPrepareScheduler:
         mSeqUsedQ: Optional[cute.Tensor],
         mCuSeqlensQ: Optional[cute.Tensor],
         seqlen_q_static: Int32,
-        tile_m_divmod: FastDivmodDivisor,
+        tile_m_divmod: FastDivmodDivisorV2,
         num_batch: Int32,
     ):
         seqlen = Int32(0)
@@ -320,8 +371,9 @@ class FlashPrepareScheduler:
         seqlen_k_static: Int32,
         seqlen_k_new_static: Int32,
         mLeftPadK: Optional[cute.Tensor],
-        tile_n_divmod: FastDivmodDivisor,
+        tile_n_divmod: FastDivmodDivisorV2,
         num_batch: Int32,
+        decode_window_left: Optional[Int32],
     ):
         leftpad_k = (
             mLeftPadK[batch_idx]
@@ -356,10 +408,11 @@ class FlashPrepareScheduler:
         else:
             seqlen_new = seqlen_k_new_static
         seqlen = seqlen - leftpad_k + seqlen_new
+        blocks = (seqlen + self.tile_n - 1) // tile_n_divmod
+        if const_expr(decode_window_left is not None):
+            blocks -= cutlass.max(seqlen - 1 - decode_window_left, 0) // tile_n_divmod
         return (
-            (seqlen + self.tile_n - 1) // tile_n_divmod
-            if batch_idx < num_batch and lane_idx < self.k_num_batch_per_warp
-            else Int32(0)
+            blocks if batch_idx < num_batch and lane_idx < self.k_num_batch_per_warp else Int32(0)
         )
 
     @cute.jit
