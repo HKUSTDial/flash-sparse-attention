@@ -5,6 +5,18 @@ from typing import Optional
 
 
 @functools.lru_cache(maxsize=None)
+def is_gfx936(device: torch.device) -> bool:
+    if device.type != "cuda" or torch.version.hip is None:
+        return False
+    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+    return arch.split(":", 1)[0] == "gfx936"
+
+
+def is_gfx936_triton37(device: torch.device) -> bool:
+    return triton.__version__.split("+", 1)[0] == "3.7.0" and is_gfx936(device)
+
+
+@functools.lru_cache(maxsize=None)
 def get_device():
     """
     Get the appropriate device for computation.

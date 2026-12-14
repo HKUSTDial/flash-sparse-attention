@@ -10,7 +10,7 @@ from flash_sparse_attn.ops.triton.flash_bwd import (
     _flash_attn_backward,
     _flash_attn_varlen_backward,
 )
-from flash_sparse_attn.ops.triton.utils import ensure_contiguous
+from flash_sparse_attn.ops.triton.utils import ensure_contiguous, is_gfx936_triton37
 
 
 class FlashAttnFunc(torch.autograd.Function):
@@ -318,6 +318,43 @@ def flash_attn_func(
 
     :returns: If return_lse is False, returns out with shape [batch_size, seqlen_q, num_heads, head_dim]. If return_lse is True, returns a tuple (out, lse), where lse has shape [batch_size, num_heads, seqlen_q].
     """
+    if (
+        query.ndim == 4
+        and query.shape[0] == 1
+        and query.shape[2:] == (32, 128)
+        and is_gfx936_triton37(query.device)
+        and key.ndim == 4
+        and key.shape[0] == 1
+        and key.shape[2:] == (8, 128)
+        and value.shape == key.shape
+        and all(t.dtype == torch.bfloat16 and t.is_contiguous() and t.device == query.device
+                for t in (query, key, value))
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)))
+        and not (is_sparse or is_local or is_quant or is_split_qo or is_split_kv)
+        and softmax_threshold is None
+        and all(x is None for x in (num_kv_splits, num_qo_splits, seqused_k, window_sizes,
+                                    query_scale, key_scale, value_scale))
+        and softmax_scale in (None, 128**-0.5)
+    ):
+        sq, sk = query.shape[1], key.shape[1]
+        if sq == 1 and 1024 <= sk <= 32768:
+            from .hygon_fwd import decode
+
+            with torch.cuda.device(query.device):
+                return decode(query, key, value, return_lse=return_lse)
+        if (
+            is_causal and not pack_gqa
+            and sq == sk and sk in (1024, 2048, 4096, 8192, 16384, 32768)
+        ):
+            from .hygon_fwd import dense_causal_prefill, packed_causal_prefill
+
+            with torch.cuda.device(query.device):
+                if sk == 1024:
+                    out, lse = dense_causal_prefill(query, key, value)
+                else:
+                    out, lse = packed_causal_prefill(query, key, value, block_n=64 if sk == 2048 else 32)
+            return (out, lse) if return_lse else out
+
     return FlashAttnFunc.apply(
         query,
         key,

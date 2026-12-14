@@ -553,6 +553,24 @@ def _flash_attn_backward(
             device=device,
         )
 
+    if (
+        not is_autotune and is_causal and not (is_sparse or is_local or is_quant or is_split_qo)
+        and batch_size == 1 and num_heads_q == 32 and num_heads_kv == 8 and head_dim == 128
+        and seqlen_q == seqlen_k and seqlen_q in (1024, 2048, 4096, 8192, 16384, 32768)
+        and softmax_scale in (128**-0.5, 1.0 / (128**0.5))
+        and softmax_threshold == 0.0
+        and all(x is None for x in (window_sizes, num_splits, q_scale, k_scale, v_scale,
+                                    seqused_k, tile_m, tile_n, num_warps, num_stages))
+        and all(x.dtype == torch.bfloat16 and x.device == device and x.is_contiguous()
+                for x in (q, k, v, out, dout))
+        and lse.is_contiguous() and lse.dtype == torch.float32
+        and utils.is_gfx936_triton37(device)
+    ):
+        from .hygon_bwd import causal_backward
+
+        with torch.cuda.device(device):
+            return causal_backward(q, k, v, out, lse, dout)
+
     # Setup launch configuration
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
     seqlen_q_cache = autotuner.get_seqlen_bucket(seqlen_q)
