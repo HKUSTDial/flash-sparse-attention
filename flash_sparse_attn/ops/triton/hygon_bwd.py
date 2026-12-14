@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .hygon_prefill import _LOG2_SCALE, _pack_value, _packed_value_offset, _weight_operand
+from .hygon_fwd import _LOG2_SCALE, _pack_value, _packed_value_offset, _weight_operand
 
 
 @triton.jit

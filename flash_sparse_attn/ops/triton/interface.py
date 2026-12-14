@@ -338,7 +338,7 @@ def flash_attn_func(
     ):
         sq, sk = query.shape[1], key.shape[1]
         if sq == 1 and 1024 <= sk <= 32768:
-            from .hygon_decode import decode
+            from .hygon_fwd import decode
 
             with torch.cuda.device(query.device):
                 return decode(query, key, value, return_lse=return_lse)
@@ -346,7 +346,7 @@ def flash_attn_func(
             is_causal and not pack_gqa
             and sq == sk and sk in (1024, 2048, 4096, 8192, 16384, 32768)
         ):
-            from .hygon_prefill import dense_causal_prefill, packed_causal_prefill
+            from .hygon_fwd import dense_causal_prefill, packed_causal_prefill
 
             with torch.cuda.device(query.device):
                 if sk == 1024:

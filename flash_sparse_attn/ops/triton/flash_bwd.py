@@ -566,7 +566,7 @@ def _flash_attn_backward(
         and lse.is_contiguous() and lse.dtype == torch.float32
         and utils.is_gfx936_triton37(device)
     ):
-        from .hygon_dense_backward import causal_backward
+        from .hygon_bwd import causal_backward
 
         with torch.cuda.device(device):
             return causal_backward(q, k, v, out, lse, dout)
