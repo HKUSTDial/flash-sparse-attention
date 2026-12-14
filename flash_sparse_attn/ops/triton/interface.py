@@ -10,7 +10,7 @@ from flash_sparse_attn.ops.triton.flash_bwd import (
     _flash_attn_backward,
     _flash_attn_varlen_backward,
 )
-from flash_sparse_attn.ops.triton.utils import ensure_contiguous, is_gfx936, is_gfx936_triton37
+from flash_sparse_attn.ops.triton.utils import ensure_contiguous, is_gfx936_triton37
 
 
 class FlashAttnFunc(torch.autograd.Function):
@@ -322,7 +322,7 @@ def flash_attn_func(
         query.ndim == 4
         and query.shape[0] == 1
         and query.shape[2:] == (32, 128)
-        and is_gfx936(query.device)
+        and is_gfx936_triton37(query.device)
         and key.ndim == 4
         and key.shape[0] == 1
         and key.shape[2:] == (8, 128)
@@ -330,50 +330,29 @@ def flash_attn_func(
         and all(t.dtype == torch.bfloat16 and t.is_contiguous() and t.device == query.device
                 for t in (query, key, value))
         and not (torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)))
-        and not (is_local or is_quant or is_split_qo)
+        and not (is_sparse or is_local or is_quant or is_split_qo or is_split_kv)
+        and softmax_threshold is None
         and all(x is None for x in (num_kv_splits, num_qo_splits, seqused_k, window_sizes,
                                     query_scale, key_scale, value_scale))
         and softmax_scale in (None, 128**-0.5)
     ):
         sq, sk = query.shape[1], key.shape[1]
-        if sq == 1 and 1024 <= sk <= 131072 and not is_sparse and softmax_threshold is None:
-            from flash_sparse_attn.ops.triton.hygon_decode import decode
+        if sq == 1 and 1024 <= sk <= 32768:
+            from .hygon_decode import decode
 
             with torch.cuda.device(query.device):
                 return decode(query, key, value, return_lse=return_lse)
         if (
-            is_causal and not (is_sparse or pack_gqa or is_split_kv)
-            and sq == sk and sk in (1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072)
-            and softmax_threshold is None
+            is_causal and not pack_gqa
+            and sq == sk and sk in (1024, 2048, 4096, 8192, 16384, 32768)
         ):
-            if sk in (2048, 4096, 8192, 16384, 32768) and is_gfx936_triton37(query.device):
-                from .hygon_prefill_4k import packed_causal_prefill
+            from .hygon_prefill import dense_causal_prefill, packed_causal_prefill
 
-                with torch.cuda.device(query.device):
+            with torch.cuda.device(query.device):
+                if sk == 1024:
+                    out, lse = dense_causal_prefill(query, key, value)
+                else:
                     out, lse = packed_causal_prefill(query, key, value, block_n=64 if sk == 2048 else 32)
-                return (out, lse) if return_lse else out
-            if sk == 4096:
-                from .hygon_prefill_4k import dense_prefill_4k as prefill
-            else:
-                from .hygon_prefill import dense_causal_prefill as prefill
-
-            with torch.cuda.device(query.device):
-                out, lse = prefill(query, key, value)
-            return (out, lse) if return_lse else out
-        if (
-            is_sparse and is_causal and not (pack_gqa or is_split_kv)
-            and sq == sk
-            and (sk in (4096, 8192, 16384, 32768) or (sk in (1024, 2048) and is_gfx936_triton37(query.device)))
-            and (softmax_threshold is None or softmax_threshold in (0.1, 1.0))
-        ):
-            threshold = 1.0 if softmax_threshold is None else softmax_threshold
-            if sk == 4096 and threshold == 1.0 and not is_gfx936_triton37(query.device):
-                from .hygon_sparse_prefill_4k import sparse_causal_prefill_4k as sparse_prefill
-            else:
-                from .hygon_sparse_prefill import sparse_prefill
-
-            with torch.cuda.device(query.device):
-                out, lse = sparse_prefill(query, key, value, threshold=threshold)
             return (out, lse) if return_lse else out
 
     return FlashAttnFunc.apply(

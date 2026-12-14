@@ -554,11 +554,11 @@ def _flash_attn_backward(
         )
 
     if (
-        not is_autotune and is_causal and not (is_local or is_quant or is_split_qo)
+        not is_autotune and is_causal and not (is_sparse or is_local or is_quant or is_split_qo)
         and batch_size == 1 and num_heads_q == 32 and num_heads_kv == 8 and head_dim == 128
         and seqlen_q == seqlen_k and seqlen_q in (1024, 2048, 4096, 8192, 16384, 32768)
         and softmax_scale in (128**-0.5, 1.0 / (128**0.5))
-        and softmax_threshold == (1.0 if is_sparse else 0.0)
+        and softmax_threshold == 0.0
         and all(x is None for x in (window_sizes, num_splits, q_scale, k_scale, v_scale,
                                     seqused_k, tile_m, tile_n, num_warps, num_stages))
         and all(x.dtype == torch.bfloat16 and x.device == device and x.is_contiguous()
@@ -566,10 +566,10 @@ def _flash_attn_backward(
         and lse.is_contiguous() and lse.dtype == torch.float32
         and utils.is_gfx936_triton37(device)
     ):
-        from .hygon_backward import causal_backward
+        from .hygon_dense_backward import causal_backward
 
         with torch.cuda.device(device):
-            return causal_backward(q, k, v, out, lse, dout, is_sparse)
+            return causal_backward(q, k, v, out, lse, dout)
 
     # Setup launch configuration
     TILE_K = max(triton.next_power_of_2(head_dim), 32)
@@ -626,13 +626,8 @@ def _flash_attn_backward(
     seqlen_q_rounded = (seqlen_q + TILE_M - 1) // TILE_M * TILE_M
     seqlen_k_rounded = (seqlen_k + TILE_N - 1) // TILE_N * TILE_N
     dq = torch.empty_like(q, dtype=dout.dtype)
-    # On gfx936, atomically accumulating multiple query heads in BF16 loses
-    # precision. Round only after every head has contributed to dK and dV.
-    accum_dtype = dout.dtype
-    if dout.dtype == torch.bfloat16 and qhead_per_kvhead > 1 and not is_split_qo and utils.is_gfx936(device):
-        accum_dtype = torch.float32
-    dk = torch.zeros_like(k, dtype=accum_dtype)
-    dv = torch.zeros_like(v, dtype=accum_dtype)
+    dk = torch.zeros_like(k, dtype=dout.dtype)
+    dv = torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (batch_size, num_heads_q, seqlen_q_rounded),
         dtype=torch.float32,
@@ -795,7 +790,7 @@ def _flash_attn_backward(
             padded_tile_n=TILE_N,
         )
 
-    return dq, dk.to(dout.dtype), dv.to(dout.dtype)
+    return dq, dk, dv
 
 
 def _flash_attn_varlen_backward(
@@ -922,13 +917,8 @@ def _flash_attn_varlen_backward(
     total_q_rounded = (total_q + batch_size * TILE_M - 1) // TILE_M * TILE_M
     total_k_rounded = (total_k + batch_size * TILE_N - 1) // TILE_N * TILE_N
     dq = torch.empty_like(q, dtype=dout.dtype)
-    # On gfx936, atomically accumulating multiple query heads in BF16 loses
-    # precision. Round only after every head has contributed to dK and dV.
-    accum_dtype = dout.dtype
-    if dout.dtype == torch.bfloat16 and qhead_per_kvhead > 1 and not is_split_qo and utils.is_gfx936(device):
-        accum_dtype = torch.float32
-    dk = torch.zeros_like(k, dtype=accum_dtype)
-    dv = torch.zeros_like(v, dtype=accum_dtype)
+    dk = torch.zeros_like(k, dtype=dout.dtype)
+    dv = torch.zeros_like(v, dtype=dout.dtype)
     lse_log2 = torch.empty(
         (num_heads_q, total_q_rounded),
         dtype=torch.float32,
@@ -1100,4 +1090,4 @@ def _flash_attn_varlen_backward(
             padded_tile_n=TILE_N,
         )
 
-    return dq, dk.to(dout.dtype), dv.to(dout.dtype)
+    return dq, dk, dv

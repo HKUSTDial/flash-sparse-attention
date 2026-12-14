@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .hygon_prefill_4k import _LOG2_SCALE, _pack_value, _packed_value_offset, _weight_operand
+from .hygon_prefill import _LOG2_SCALE, _pack_value, _packed_value_offset, _weight_operand
 
 
 @triton.jit
@@ -183,7 +183,25 @@ def _combine_pairs(A, B, DK, DV, COUNT: tl.constexpr, TILE: tl.constexpr):
     tl.store(DV + i, tl.load(B + i) + tl.load(B + COUNT + i))
 
 
-def dense_gradients(q, k, v, out, dout, lse, dq, dk, dv, combine_heads):
+@triton.jit
+def _combine(A, B, K, V, S: tl.constexpr, first_kv_head=0):
+    n = tl.program_id(0) * 8 + tl.arange(0, 8)
+    h = tl.program_id(1)
+    d = tl.arange(0, 128)
+    src = (h * 4 * S + n[:, None]) * 128 + d[None, :]
+    a = tl.full((8, 128), 0, tl.float32)
+    b = tl.full((8, 128), 0, tl.float32)
+    for i in tl.static_range(4):
+        a += tl.load(A + src + i * S * 128)
+        b += tl.load(B + src + i * S * 128)
+    dst = (n[:, None] * 8 + h + first_kv_head) * 128 + d[None, :]
+    tl.store(K + dst, a)
+    tl.store(V + dst, b)
+
+
+def causal_backward(q, k, v, out, lse, dout):
+    dq = torch.empty_like(q)
+    dk, dv = torch.empty_like(k), torch.empty_like(v)
     length = q.shape[1]
     packed_k = torch.empty_like(k)
     config = dict(num_stages=1, matrix_instr_nonkdim=16, kpack=1)
@@ -214,10 +232,10 @@ def dense_gradients(q, k, v, out, dout, lse, dq, dk, dv, combine_heads):
                 )
                 past_head = first_head + cache_heads
                 if past_head % partial_heads == 0:
-                    combine_heads[(length // 8, partial_heads // 4)](
+                    _combine[(length // 8, partial_heads // 4)](
                         dk_heads, dv_heads, dk, dv, length, (past_head - partial_heads) // 4,
                     )
-            return
+            return dq, dk, dv
     delta = torch.empty_like(lse)
     _prepare[(length // 32, 40)](out, dout, delta, k, packed_k, length, num_warps=4)
     _dense_dq[(length // 128, 32)](
@@ -231,3 +249,4 @@ def dense_gradients(q, k, v, out, dout, lse, dq, dk, dv, combine_heads):
         q, k, v, dout, lse, delta, dk_pairs, dv_pairs, length, 32, 64, num_warps=4, **config,
     )
     _combine_pairs[(k.numel() // 512,)](dk_pairs, dv_pairs, dk, dv, k.numel(), 512)
+    return dq, dk, dv
