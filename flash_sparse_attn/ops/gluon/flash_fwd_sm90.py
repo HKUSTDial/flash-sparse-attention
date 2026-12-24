@@ -5,7 +5,6 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.hopper import warpgroup_mma_init
 
 from flash_sparse_attn.ops.gluon.scheduler import (
     AttnFwdConfig,
@@ -195,54 +194,62 @@ class FlashAttentionForwardSm90:
                     gl.sum(row_sum_partial, 1), self.config.mma_s_row_layout
                 )
 
-            # Keep the pending operand types uniform when there is no previous PV.
-            O_pending = warpgroup_mma_init(acc_O)
-            rP_prev = gl.zeros([self.config.TILE_M, self.config.TILE_N], sQ.dtype, mma_o_lhs_layout)
-            if is_first:
-                acc_S = warpgroup_mma_wait(num_outstanding=0, deps=(S_pending,))
-            else:
+            # Keep pending PV operands inside the branch to avoid WGMMA serialization
+            if (iter != 0) & (~is_prev_skip):
                 (sV,) = self.v_pipeline.consumer_wait(iter - 1)
-                if not self.config.IS_SPARSE or not is_prev_skip:
-                    O_pending, rP_prev = gemm_rs(acc_O, rP, sV, lhs_layout=mma_o_lhs_layout)
-                    acc_S = warpgroup_mma_wait(num_outstanding=1, deps=(S_pending,))
+                O_pending, rP_prev = gemm_rs(acc_O, rP, sV, lhs_layout=mma_o_lhs_layout)
+                acc_S = warpgroup_mma_wait(num_outstanding=1, deps=(S_pending,))
+                self.k_pipeline.consumer_release(iter)
+                acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, n_block)
+                row_max_curr = gl.max(acc_S, axis=1)
+                if self.config.IS_SPARSE:
+                    row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
                 else:
-                    acc_S = warpgroup_mma_wait(num_outstanding=0, deps=(S_pending,))
-            self.k_pipeline.consumer_release(iter)
+                    # Apply online softmax
+                    row_max, safe_max, row_scale = softmax_sched.update_row_scale(
+                        row_max, row_max_curr
+                    )
+                    rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
+                    rP_next = compute_p(rPlog2)
+                    row_sum_partial = accumulate_row_sum(row_sum_partial, rP_next, row_scale)
 
-            # Apply mask to S
-            acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, n_block)
-
-            row_max_curr = gl.max(acc_S, axis=1)
-            if self.config.IS_SPARSE:
-                row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
-
-                # Vote after completing the previous PV and releasing its V slot.
+                # Wait for O
+                # TODO: Keep independent softmax and pack work before wait0 in SASS.
+                # https://github.com/triton-lang/triton/issues/13133
+                acc_O, rP_prev = warpgroup_mma_wait(num_outstanding=0, deps=(O_pending, rP_prev))
+                self.v_pipeline.consumer_release(iter - 1)
+            else:
+                # A skipped PV still consumes its V slot
                 if not is_first:
-                    if not is_prev_skip:
-                        acc_O, rP_prev = warpgroup_mma_wait(
-                            num_outstanding=0, deps=(O_pending, rP_prev)
-                        )
+                    (sV,) = self.v_pipeline.consumer_wait(iter - 1)
                     self.v_pipeline.consumer_release(iter - 1)
+                acc_S = warpgroup_mma_wait(num_outstanding=0, deps=(S_pending,))
+                self.k_pipeline.consumer_release(iter)
+                acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, n_block)
+                row_max_curr = gl.max(acc_S, axis=1)
+                if self.config.IS_SPARSE:
+                    row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
+                else:
+                    # Apply online softmax
+                    row_max, safe_max, row_scale = softmax_sched.update_row_scale(
+                        row_max, row_max_curr
+                    )
+                    rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
+                    rP_next = compute_p(rPlog2)
+                    row_sum_partial = accumulate_row_sum(row_sum_partial, rP_next, row_scale)
+
+            if self.config.IS_SPARSE:
                 is_skip = ~is_first & reduce_pred(row_predicates, SCOPE="partition")
 
             if not self.config.IS_SPARSE or not is_skip:
-                # Apply online softmax
-                row_max, safe_max, row_scale = softmax_sched.update_row_scale(row_max, row_max_curr)
-                rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
-                rP_next = compute_p(rPlog2)
-                row_sum_partial = accumulate_row_sum(row_sum_partial, rP_next, row_scale)
-
-                if not self.config.IS_SPARSE and not is_first:
-                    # NOTE: Complete PV before rescaling accumulated O.
-                    # Wait for O
-                    # TODO: Move independent softmax and pack work before wait0 once supported.
-                    # https://github.com/triton-lang/triton/issues/13133
-                    acc_O, rP_prev = warpgroup_mma_wait(
-                        num_outstanding=0, deps=(O_pending, rP_prev)
+                if self.config.IS_SPARSE:
+                    # Apply online softmax
+                    row_max, safe_max, row_scale = softmax_sched.update_row_scale(
+                        row_max, row_max_curr
                     )
-
-                    # Release V
-                    self.v_pipeline.consumer_release(iter - 1)
+                    rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
+                    rP_next = compute_p(rPlog2)
+                    row_sum_partial = accumulate_row_sum(row_sum_partial, rP_next, row_scale)
 
                 # Rescale O accumulator
                 acc_O = rescale_o(acc_O, row_scale)
