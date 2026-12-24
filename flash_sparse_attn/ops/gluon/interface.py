@@ -18,6 +18,14 @@ from flash_sparse_attn.ops.gluon.flash_bwd_sm90 import (
     _flash_attn_backward_sm90,
     _flash_attn_varlen_backward_sm90,
 )
+from flash_sparse_attn.ops.gluon.flash_fwd_sm100 import (
+    _flash_attn_forward_sm100,
+    _flash_attn_varlen_forward_sm100,
+)
+from flash_sparse_attn.ops.gluon.flash_bwd_sm100 import (
+    _flash_attn_backward_sm100,
+    _flash_attn_varlen_backward_sm100,
+)
 from flash_sparse_attn.ops.gluon.utils import ensure_contiguous, get_device, get_device_arch
 
 
@@ -46,7 +54,9 @@ class FlashAttnFunc(torch.autograd.Function):
     ):
         device = get_device()
         arch = get_device_arch(device)
-        if arch // 10 == 9:
+        if arch // 10 == 10:
+            flash_attn_forward_interface = _flash_attn_forward_sm100
+        elif arch // 10 == 9:
             flash_attn_forward_interface = _flash_attn_forward_sm90
         elif arch // 10 == 8:
             flash_attn_forward_interface = _flash_attn_forward_sm80
@@ -96,7 +106,9 @@ class FlashAttnFunc(torch.autograd.Function):
     def backward(ctx, dout: torch.Tensor, *args):
         device = get_device()
         arch = get_device_arch(device)
-        if arch // 10 == 9:
+        if arch // 10 == 10:
+            flash_attn_backward_interface = _flash_attn_backward_sm100
+        elif arch // 10 == 9:
             flash_attn_backward_interface = _flash_attn_backward_sm90
         elif arch // 10 == 8:
             flash_attn_backward_interface = _flash_attn_backward_sm80
@@ -157,7 +169,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
     ):
         device = get_device()
         arch = get_device_arch(device)
-        if arch // 10 == 9:
+        if arch // 10 == 10:
+            flash_attn_forward_interface = _flash_attn_varlen_forward_sm100
+        elif arch // 10 == 9:
             flash_attn_forward_interface = _flash_attn_varlen_forward_sm90
         elif arch // 10 == 8:
             flash_attn_forward_interface = _flash_attn_varlen_forward_sm80
@@ -224,7 +238,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
     def backward(ctx, dout: torch.Tensor, *args):
         device = get_device()
         arch = get_device_arch(device)
-        if arch // 10 == 9:
+        if arch // 10 == 10:
+            flash_attn_backward_interface = _flash_attn_varlen_backward_sm100
+        elif arch // 10 == 9:
             flash_attn_backward_interface = _flash_attn_varlen_backward_sm90
         elif arch // 10 == 8:
             flash_attn_backward_interface = _flash_attn_varlen_backward_sm80
