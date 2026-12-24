@@ -4,22 +4,35 @@ from triton.experimental.gluon import language as gl
 
 
 @gluon.constexpr_function
-def get_mask_atom_stride(layout):
+def get_mask_layout(layout):
+    """
+    Derive the packed mask mapping from the score register layout.
+
+    :param layout: distributed layout of the score tile
+
+    :return mask_atom: contiguous columns per thread in each group
+    :return mask_stride: distance between adjacent groups of columns
+    :return is_asm: whether to use the inline PTX mask primitives
+    """
     if isinstance(layout, gl.DistributedLinearLayout):
         # TMEM 32x32b loads place 32 contiguous score columns in each thread.
         assert layout.reg_bases[:5] == [[0, 1 << i] for i in range(5)], (
             "SM100 packed masks require 32 contiguous columns per thread"
         )
-        return 1, 1
+        return 1, 1, True
+    if isinstance(layout, gl.NVMMADistributedLayout):
+        assert layout.version[0] in (2, 3), "Packed masks require NVMMAv2 or NVMMAv3"
+        if layout.version[0] == 3:
+            assert layout.warps_per_cta[1] == 1, "Packed MMAv3 masks require warp groups along M"
+        return 2, 8 * layout.warps_per_cta[1], True
 
-    assert isinstance(layout, gl.NVMMADistributedLayout), (
-        "Packed masks require an NVIDIA MMA layout"
+    assert isinstance(layout, gl.amd.AMDMFMALayout) and getattr(layout, "mmac_layout", 0) == 1, (
+        "Packed masks require AMDMFMA or gfx938 legacy MMAC"
     )
-    assert layout.version[0] in (2, 3), "Packed masks require MMAv2 or MMAv3"
-    if layout.version[0] == 3:
-        assert layout.warps_per_cta[1] == 1, "Packed MMAv3 masks require warp groups along M"
-        return 2, 8
-    return 2, 8 * layout.warps_per_cta[1]
+    assert layout.rank == 2 and layout.instr_shape[:2] == [16, 16], (
+        "Packed MMAC masks require a rank-2 layout with a 16x16 instruction"
+    )
+    return 1, 4, False
 
 
 @gluon.jit
@@ -28,26 +41,34 @@ def make_prefix_mask(
     col_base,
     mask_atom: gl.constexpr,
     mask_stride: gl.constexpr,
+    is_asm: gl.constexpr = True,
 ):
-    return gl.inline_asm_elementwise(
-        f"""{{
-        .reg .s32 offset, rank, remainder, shift;
-        sub.s32 offset, $1, $2;
-        shr.s32 rank, offset, {mask_stride.bit_length() - 1};
-        shl.b32 rank, rank, {mask_atom.bit_length() - 1};
-        and.b32 remainder, offset, {mask_stride - 1};
-        min.s32 remainder, remainder, {mask_atom};
-        add.s32 rank, rank, remainder;
-        sub.s32 shift, 32, rank;
-        max.s32 shift, shift, 0;
-        shr.b32 $0, 0xffffffff, shift;
-        }}""",
-        "=r,r,r",
-        [col_limit, col_base],
-        dtype=gl.uint32,
-        is_pure=True,
-        pack=1,
-    )
+    if is_asm:
+        return gl.inline_asm_elementwise(
+            f"""{{
+            .reg .s32 offset, rank, remainder, shift;
+            sub.s32 offset, $1, $2;
+            shr.s32 rank, offset, {mask_stride.bit_length() - 1};
+            shl.b32 rank, rank, {mask_atom.bit_length() - 1};
+            and.b32 remainder, offset, {mask_stride - 1};
+            min.s32 remainder, remainder, {mask_atom};
+            add.s32 rank, rank, remainder;
+            sub.s32 shift, 32, rank;
+            max.s32 shift, shift, 0;
+            shr.b32 $0, 0xffffffff, shift;
+            }}""",
+            "=r,r,r",
+            [col_limit, col_base],
+            dtype=gl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        offset = col_limit - col_base
+        rank = (offset >> (mask_stride.bit_length() - 1)) * mask_atom
+        rank += gl.minimum(offset & (mask_stride - 1), mask_atom)
+        shift = gl.minimum(gl.maximum(32 - rank, 0), 31)
+        return gl.where(rank > 0, gl.cast(0xFFFFFFFF, gl.uint32) >> shift.to(gl.uint32), 0)
 
 
 @gluon.jit
@@ -57,10 +78,11 @@ def make_interval_mask(
     col_base,
     mask_atom: gl.constexpr,
     mask_stride: gl.constexpr,
+    is_asm: gl.constexpr = True,
 ):
-    return make_prefix_mask(col_limit_max, col_base, mask_atom, mask_stride) & ~make_prefix_mask(
-        col_limit_min, col_base, mask_atom, mask_stride
-    )
+    return make_prefix_mask(
+        col_limit_max, col_base, mask_atom, mask_stride, is_asm
+    ) & ~make_prefix_mask(col_limit_min, col_base, mask_atom, mask_stride, is_asm)
 
 
 @gluon.jit
@@ -132,8 +154,10 @@ def apply_mask(
 
     TILE_M: gl.constexpr = acc_S.shape[1 if SWAP_AB else 0]
     TILE_N: gl.constexpr = acc_S.shape[0 if SWAP_AB else 1]
-    mask_atom: gl.constexpr = get_mask_atom_stride(acc_S.type.layout)[0]
-    mask_stride: gl.constexpr = get_mask_atom_stride(acc_S.type.layout)[1]
+    mask_layout: gl.constexpr = get_mask_layout(acc_S.type.layout)
+    mask_atom: gl.constexpr = mask_layout[0]
+    mask_stride: gl.constexpr = mask_layout[1]
+    is_asm: gl.constexpr = mask_layout[2]
 
     mask_cols: gl.constexpr = mask_stride * (32 // mask_atom)
     m_block_start = m_block * TILE_M
@@ -171,14 +195,14 @@ def apply_mask(
             window_max = near_min - window_size_right
             window_min = window_max - window_size_left
 
-        mask = make_interval_mask(near_min, near_max, col_base, mask_atom, mask_stride)
-        mask |= make_interval_mask(window_min, window_max, col_base, mask_atom, mask_stride)
+        mask = make_interval_mask(near_min, near_max, col_base, mask_atom, mask_stride, is_asm)
+        mask |= make_interval_mask(window_min, window_max, col_base, mask_atom, mask_stride, is_asm)
 
         # The causal sink is a prefix of keys, including when keys are rows.
         if SWAP_AB:
             mask |= gl.where(
                 k_idx < window_size_sink - k_base,
-                ~make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride),
+                ~make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride, is_asm),
                 0,
             )
         else:
@@ -187,9 +211,10 @@ def apply_mask(
                 col_base,
                 mask_atom,
                 mask_stride,
+                is_asm,
             )
     elif MASK_CAUSAL:
-        mask = make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride)
+        mask = make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride, is_asm)
         if SWAP_AB:
             mask = ~mask
     else:
@@ -198,25 +223,28 @@ def apply_mask(
     mask_seqlen_col: gl.constexpr = MASK_SEQLEN_Q if SWAP_AB else MASK_SEQLEN_K
     mask_seqlen_row: gl.constexpr = MASK_SEQLEN_K if SWAP_AB else MASK_SEQLEN_Q
     if mask_seqlen_col:
-        mask &= make_prefix_mask(col_limit, col_base, mask_atom, mask_stride)
+        mask &= make_prefix_mask(col_limit, col_base, mask_atom, mask_stride, is_asm)
     if mask_seqlen_row:
         mask = gl.where(row_valid, mask, 0)
 
     mask_bit = (1 << ((offs_col % mask_cols) // mask_stride * mask_atom + offs_col % mask_atom)).to(
         gl.uint32
     )
-    # TODO: pack=8 is slower yet to be optimized
-    return gl.inline_asm_elementwise(
-        """{
-            .reg .pred valid;
-            .reg .b32 bit;
-            and.b32 bit, $2, $3;
-            setp.ne.u32 valid, bit, 0;
-            selp.f32 $0, $1, 0fFF800000, valid;
-        }""",
-        "=f,f,r,r",
-        [acc_S, mask, mask_bit],
-        dtype=gl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    if is_asm:
+        # TODO: pack=8 is slower yet to be optimized
+        return gl.inline_asm_elementwise(
+            """{
+                .reg .pred valid;
+                .reg .b32 bit;
+                and.b32 bit, $2, $3;
+                setp.ne.u32 valid, bit, 0;
+                selp.f32 $0, $1, 0fFF800000, valid;
+            }""",
+            "=f,f,r,r",
+            [acc_S, mask, mask_bit],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        return gl.where((mask & mask_bit) != 0, acc_S, float("-inf"))
