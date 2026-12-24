@@ -21,6 +21,7 @@ def assert_fwd_inputs(
     num_heads_kv: int = None,
     head_dim: int = None,
     device: torch.device = None,
+    pack_gqa: bool = False,
 ):
     """
     Assert the validity of inputs for the forward kernel.
@@ -55,6 +56,8 @@ def assert_fwd_inputs(
     :type head_dim: int
     :param device: device of the tensors
     :type device: torch.device
+    :param pack_gqa: whether to pack query heads that share a key/value head
+    :type pack_gqa: bool
 
     :raises AssertionError: If any of the assertions fail
     """
@@ -74,9 +77,12 @@ def assert_fwd_inputs(
         ], "query tensor dtype must be float16 or bfloat16"
     assert q.dtype == k.dtype == v.dtype, "query/key/value tensors must have the same dtype"
     assert num_heads_q % num_heads_kv == 0, "num_heads_q must be divisible by num_heads_kv"
-    assert head_dim in [32, 64, 128, 256], (
-        "head_dim must be one of [32, 64, 128, 256] for efficient memory access"
-    )
+    assert head_dim in [64, 128], "head_dim must be one of [64, 128] for efficient memory access"
+    if pack_gqa:
+        qhead_per_kvhead = num_heads_q // num_heads_kv
+        assert qhead_per_kvhead > 0 and (qhead_per_kvhead & (qhead_per_kvhead - 1)) == 0, (
+            "PackGQA requires a power-of-two ratio of query heads to KV heads"
+        )
     if q_scale is not None and k_scale is not None and v_scale is not None:
         assert device == q_scale.device == k_scale.device == v_scale.device, (
             "All inputs must be on the same device"
@@ -192,9 +198,7 @@ def assert_bwd_inputs(
         "lse must be float32 for numerical stability in backward pass"
     )
     assert num_heads_q % num_heads_kv == 0, "num_heads_q must be divisible by num_heads_kv"
-    assert head_dim in [32, 64, 128, 256], (
-        "head_dim must be one of [32, 64, 128, 256] for efficient memory access"
-    )
+    assert head_dim in [64, 128], "head_dim must be one of [64, 128] for efficient memory access"
     if q_scale is not None and k_scale is not None and v_scale is not None:
         assert device == q_scale.device == k_scale.device == v_scale.device, (
             "All inputs must be on the same device"

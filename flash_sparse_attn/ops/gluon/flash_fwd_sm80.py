@@ -795,6 +795,7 @@ def _flash_attn_forward_sm80(
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
             device=device,
+            pack_gqa=pack_gqa,
         )
 
     # Setup launch configuration
@@ -969,6 +970,7 @@ def _flash_attn_varlen_forward_sm80(
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
             device=device,
+            pack_gqa=pack_gqa,
         )
 
     # Setup launch configuration
