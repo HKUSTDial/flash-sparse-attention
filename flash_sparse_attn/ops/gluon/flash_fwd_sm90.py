@@ -31,11 +31,13 @@ from flash_sparse_attn.ops.gluon.utils import (
 from flash_sparse_attn.ops.gluon.launch_grid import get_fwd_grid
 from flash_sparse_attn.ops.gluon.kernel_repr import fwd_repr
 from flash_sparse_attn.ops.gluon.pipeline import PipelineTmaAsyncSM90
+from flash_sparse_attn.ops.gluon.ampere_helpers import convert_layout_smem
 from flash_sparse_attn.ops.gluon.hopper_helpers import (
     make_tma_desc,
     async_load,
     tma_coords,
     warpgroup_mma_wait,
+    warpgroup_mma_wait_rs,
     gemm,
     gemm_rs,
     pack_mma_operand,
@@ -216,7 +218,7 @@ class FlashAttentionForwardSm90:
                 # Wait for O
                 # TODO: Keep independent softmax and pack work before wait0 in SASS.
                 # https://github.com/triton-lang/triton/issues/13133
-                acc_O, rP_prev = warpgroup_mma_wait(num_outstanding=0, deps=(O_pending, rP_prev))
+                acc_O = warpgroup_mma_wait_rs(O_pending, rP_prev)
                 self.v_pipeline.consumer_release(iter - 1)
             else:
                 # A skipped PV still consumes its V slot
@@ -288,10 +290,9 @@ class FlashAttentionForwardSm90:
         gl.store(gLSE, rLSE, mask=pLSE)
 
         # Reuse Q for the O epilogue
+        self.q_pipeline.consumer_tail()
         (sO,) = self.q_pipeline.get_tile()
-        sO.store(acc_O.to(sO.dtype))
-        gl.barrier()
-        rO = sO.load(self.config.copy_o_layout)
+        rO = convert_layout_smem(sO, acc_O, self.config.copy_o_layout)
         pO = self.ptrs_sched.make_out_predicate(self.config, self.work)
         gO = self.ptrs_sched.make_out_ptrs(self.config, self.work)
         gl.store(gO, rO, mask=pO)

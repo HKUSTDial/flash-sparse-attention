@@ -525,6 +525,12 @@ class PipelineTmaAsyncSM90:
         mbarrier.arrive(self.channel.release.index(iteration % self.channel.num_stages))
 
     @gluon.jit
+    def consumer_tail(self):
+        """Synchronize consumers before reusing resident shared memory."""
+        gl.static_assert(self.channel.release is None)
+        gl.barrier()
+
+    @gluon.jit
     def invalidate(self):
         """Invalidate the channel barriers after all users have finished."""
         self.channel.invalidate()
