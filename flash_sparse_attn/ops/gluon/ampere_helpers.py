@@ -30,6 +30,22 @@ def async_load(
 
 
 @gluon.jit
+def convert_layout_smem(sTile, rTile, layout: gl.constexpr):
+    """
+    Convert a register tile to another distributed layout through shared memory.
+
+    :param sTile: shared memory tile available for reuse
+    :param rTile: source register tile
+    :param layout: target distributed layout
+
+    :return: register tile in the target layout with the dtype of sTile
+    """
+    sTile.store(rTile.to(sTile.dtype))
+    gl.barrier()
+    return sTile.load(layout)
+
+
+@gluon.jit
 def reshape_acc_to_frgA(acc):
     """
     Split an accumulator along N for use as the register A operand of the next MMA.

@@ -361,6 +361,11 @@ class PipelineCpAsyncSM80:
         """
         gl.barrier(_semantic=_semantic)
 
+    @gluon.jit
+    def consumer_tail(self):
+        """Synchronize consumers before reusing resident shared memory."""
+        self.consumer_release()
+
 
 @gluon.aggregate
 class PipelineAsyncMmaSM80:
@@ -520,6 +525,12 @@ class PipelineTmaAsyncSM90:
         mbarrier.arrive(self.channel.release.index(iteration % self.channel.num_stages))
 
     @gluon.jit
+    def consumer_tail(self):
+        """Synchronize consumers before reusing resident shared memory."""
+        gl.static_assert(self.channel.release is None)
+        gl.barrier()
+
+    @gluon.jit
     def invalidate(self):
         """Invalidate the channel barriers after all users have finished."""
         self.channel.invalidate()
@@ -629,13 +640,16 @@ class PipelineTmaStoreSM90:
         async_store(tile, desc, coords, ADD=ADD)
 
     @gluon.jit
-    def producer_tail(self, READ_ONLY: gl.constexpr = False):
+    def producer_tail(self, READ_ONLY: gl.constexpr = False, REUSE: gl.constexpr = False):
         """
         Drain all outstanding TMA store groups.
 
         :param READ_ONLY: wait for SMEM reads only if true, otherwise also wait for global writes
+        :param REUSE: synchronize producer warps after the wait before reusing shared memory
         """
         store_wait(0, read_only=READ_ONLY)
+        if REUSE:
+            gl.barrier()
 
 
 @gluon.aggregate

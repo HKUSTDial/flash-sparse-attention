@@ -25,6 +25,7 @@ from flash_sparse_attn.ops.gluon.kernel_repr import bwd_repr
 from flash_sparse_attn.ops.gluon.pipeline import PipelineCpAsyncSM80, PipelineAsyncMmaSM80
 from flash_sparse_attn.ops.gluon.ampere_helpers import (
     async_load,
+    convert_layout_smem,
     gemm,
 )
 from flash_sparse_attn.ops.gluon.softmax import compute_p, compute_ds
@@ -357,16 +358,14 @@ class FlashAttentionBackwardSm80:
     def epilogue(self, acc_dK, acc_dV):
         if not self.config.IS_SPLIT_QO and self.config.QHEAD_PER_KVHEAD == 1:
             # Reuse K/V for the dK/dV epilogue after all shared-memory reads.
-            gl.barrier()
+            self.kv_pipeline.consumer_tail()
             sdK, sdV = self.kv_pipeline.get_tile()
 
         # Store dV
         if self.config.IS_SPLIT_QO or self.config.QHEAD_PER_KVHEAD > 1:
             rdV = acc_dV
         else:
-            sdV.store(acc_dV.to(sdV.dtype))
-            gl.barrier()
-            rdV = sdV.load(self.config.copy_dv_layout)
+            rdV = convert_layout_smem(sdV, acc_dV, self.config.copy_dv_layout)
         pdV = self.ptrs_sched.make_dv_predicate(self.config, self.work)
         gdV = self.ptrs_sched.make_dv_ptrs(self.config, self.work)
         if self.config.QHEAD_PER_KVHEAD > 1:
@@ -386,9 +385,7 @@ class FlashAttentionBackwardSm80:
         if self.config.IS_SPLIT_QO or self.config.QHEAD_PER_KVHEAD > 1:
             rdK = acc_dK
         else:
-            sdK.store(acc_dK.to(sdK.dtype))
-            gl.barrier()
-            rdK = sdK.load(self.config.copy_dk_layout)
+            rdK = convert_layout_smem(sdK, acc_dK, self.config.copy_dk_layout)
         pdK = self.ptrs_sched.make_dk_predicate(self.config, self.work)
         gdK = self.ptrs_sched.make_dk_ptrs(self.config, self.work)
         if self.config.QHEAD_PER_KVHEAD > 1:

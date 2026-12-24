@@ -175,6 +175,35 @@ def warpgroup_mma_wait(num_outstanding=0, deps=None, _semantic=None):
     return result
 
 
+@_core.builtin
+def warpgroup_mma_wait_rs(pending, rA, _semantic=None):
+    """
+    Drain a register x SMEM WGMMA while keeping its register operand live.
+
+    :param pending: pending FP32 accumulator returned by gemm_rs
+    :param rA: unpacked FP16 or BF16 register operand returned by gemm_rs
+    :param _semantic: compiler context supplied by Gluon for the operand layouts
+
+    :return: completed FP32 accumulator
+    """
+    # A multi-result wait puts warpGroupLocal on tt.annotate instead of the wait
+    acc = warpgroup_mma_wait(num_outstanding=0, deps=(pending,), _semantic=_semantic)
+
+    # Tie each output to its accumulator input and keep rA live through the wait
+    builder = _semantic.builder
+    num_acc = builder.get_total_elems_per_thread(acc.type.to_ir(builder))
+    num_a = builder.get_total_elems_per_thread(rA.type.to_ir(builder))
+    constraints = ["=f"] * num_acc + [str(i) for i in range(num_acc)] + ["h"] * num_a
+    return gl.inline_asm(
+        "// keep register operand live through WGMMA wait",
+        constraints=",".join(constraints),
+        args=(acc, rA),
+        result_types=acc.type,
+        is_pure=True,
+        _semantic=_semantic,
+    )
+
+
 @gluon.jit
 def pack_mma_operand(rA, dtype: gl.constexpr, layout: gl.constexpr):
     """

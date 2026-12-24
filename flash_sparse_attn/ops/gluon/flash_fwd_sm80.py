@@ -32,6 +32,7 @@ from flash_sparse_attn.ops.gluon.kernel_repr import fwd_repr
 from flash_sparse_attn.ops.gluon.pipeline import PipelineCpAsyncSM80
 from flash_sparse_attn.ops.gluon.ampere_helpers import (
     async_load,
+    convert_layout_smem,
     gemm,
     gemm_rs,
 )
@@ -242,10 +243,9 @@ class FlashAttentionForwardSm80:
         gl.store(gLSE, rLSE, mask=pLSE)
 
         # Reuse Q for the O epilogue
+        self.q_pipeline.consumer_tail()
         (sO,) = self.q_pipeline.get_tile()
-        sO.store(acc_O.to(sO.dtype))
-        gl.barrier()
-        rO = sO.load(self.config.copy_o_layout)
+        rO = convert_layout_smem(sO, acc_O, self.config.copy_o_layout)
         pO = self.ptrs_sched.make_out_predicate(self.config, self.work)
         gO = self.ptrs_sched.make_out_ptrs(self.config, self.work)
         gl.store(gO, rO, mask=pO)
