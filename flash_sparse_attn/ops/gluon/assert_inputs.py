@@ -260,8 +260,11 @@ def assert_fwd_combine_inputs(
     assert out_partial.device == lse_partial.device == out.device == lse.device, (
         "All inputs must be on the same device"
     )
-    assert out_partial.dtype == lse_partial.dtype == lse.dtype == torch.float32, (
-        "out_partial/lse_partial/lse tensors must be float32 for numerical stability"
+    assert out_partial.dtype in (out.dtype, torch.float32), (
+        "out_partial must match the output dtype or be float32"
+    )
+    assert lse_partial.dtype == lse.dtype == torch.float32, (
+        "lse_partial/lse tensors must be float32 for numerical stability"
     )
     assert out.dtype in [
         torch.float16,

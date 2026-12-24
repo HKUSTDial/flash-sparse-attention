@@ -241,14 +241,11 @@ class FlashAttentionForwardSm80:
         rLSE = gl.convert_layout(rLSE, self.config.mma_o_row_layout)
         gl.store(gLSE, rLSE, mask=pLSE)
 
-        # Keep split partials in FP32. Reuse Q for the final output only.
-        if self.config.IS_SPLIT_KV:
-            rO = acc_O
-        else:
-            (sO,) = self.q_pipeline.get_tile()
-            sO.store(acc_O.to(sO.dtype))
-            gl.barrier()
-            rO = sO.load(self.config.copy_o_layout)
+        # Reuse Q for the O epilogue
+        (sO,) = self.q_pipeline.get_tile()
+        sO.store(acc_O.to(sO.dtype))
+        gl.barrier()
+        rO = sO.load(self.config.copy_o_layout)
         pO = self.ptrs_sched.make_out_predicate(self.config, self.work)
         gO = self.ptrs_sched.make_out_ptrs(self.config, self.work)
         gl.store(gO, rO, mask=pO)
@@ -382,7 +379,7 @@ def _fwd_sm80_kernel(
         copy_q_layout=copy_q_layout,
         copy_k_layout=copy_k_layout,
         copy_v_layout=copy_v_layout,
-        copy_o_layout=mma_o_layout if IS_SPLIT_KV else copy_o_layout,
+        copy_o_layout=copy_o_layout,
         mma_s_layout=mma_s_layout,
         mma_o_layout=mma_o_layout,
         PACK_GQA=PACK_GQA,
@@ -591,7 +588,7 @@ def _flash_attn_forward_sm80(
     if is_split_kv:
         out_partial = torch.empty(
             (num_splits, batch_size, num_heads_q, seqlen_q, head_dim),
-            dtype=torch.float32,
+            dtype=q.dtype,
             device=q.device,
         )
         lse_partial = torch.empty(
@@ -770,7 +767,7 @@ def _flash_attn_varlen_forward_sm80(
     if is_split_kv:
         out_partial = torch.empty(
             (num_splits, num_heads_q, total_q, head_dim),
-            dtype=torch.float32,
+            dtype=q.dtype,
             device=q.device,
         )
         lse_partial = torch.empty(
