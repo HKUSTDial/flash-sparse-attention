@@ -1,7 +1,4 @@
-# Copyright (c) 2026, Jingze Shi.
 # Copyright (c) 2025, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
-# A reimplementation of ttps://github.com/HKUSTDial/flash-sparse-attention/blob/main/flash_sparse_attn/ops/triton/flash_bwd_preprocess.py
-# from Triton to Cute-DSL.
 # A reimplementation of https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_bwd_preprocess_kernel.h
 # from Cutlass C++ to Cute-DSL.
 #
@@ -28,7 +25,7 @@ from cutlass.cutlass_dsl import Arch, BaseDSL
 from quack import copy_utils, layout_utils
 
 from flash_sparse_attn.ops.cute import utils
-from flash_sparse_attn.ops.cute.seqlen_info import SeqlenInfo
+from flash_sparse_attn.ops.cute.seqlen_info import SeqlenInfo, sequence_row_offset
 from quack.cute_dsl_utils import ParamsBase
 from flash_sparse_attn.ops.cute.tile_scheduler import (
     SingleTileScheduler,
@@ -36,6 +33,11 @@ from flash_sparse_attn.ops.cute.tile_scheduler import (
     TileSchedulerArguments,
 )
 from flash_sparse_attn.ops.cute.pack_gqa import pack_gqa_layout
+
+
+def offset_rows(mT: cute.Tensor, row_offset) -> cute.Tensor:
+    """Move the scratch tensor by a sequence offset in packed rows."""
+    return cute.domain_offset((row_offset,) + (None,) * (cute.rank(mT) - 1), mT)
 
 
 class FlashAttentionBackwardPreprocess:
@@ -61,7 +63,7 @@ class FlashAttentionBackwardPreprocess:
         :type tile_m: int
         :param num_threads: number of threads
         :type num_threads: int
-        :param hdim_multiple_of: accumulator alignment shared with the main backward kernel
+        :param hdim_multiple_of: accumulator alignment shared with the main backward kernel.
         """
         self.use_pdl = BaseDSL._get_dsl().get_arch_enum() >= Arch.sm_90a
         self.dtype = dtype
@@ -155,7 +157,6 @@ class FlashAttentionBackwardPreprocess:
         if const_expr(mPdPsum.element_type not in [Float32]):
             raise TypeError("PdPsum tensor must be Float32")
         if const_expr(mdQaccum is not None):
-            assert self.pack_gqa is False
             assert self.use_padded_offsets is True
             if const_expr(mdQaccum.element_type not in [Float32]):
                 raise TypeError("dQaccum tensor must be Float32")
@@ -168,6 +169,7 @@ class FlashAttentionBackwardPreprocess:
         if const_expr(mdLSE is not None):
             if const_expr(mdLSE.element_type not in [Float32]):
                 raise TypeError("dLSE tensor must be Float32")
+
         self._setup_attributes()
 
         # (b, s, h, d)  -> (s, d, h, b)  or
@@ -175,6 +177,8 @@ class FlashAttentionBackwardPreprocess:
         QO_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
         mO, mdO = [
             cute.make_tensor(mX.iterator, cute.select(mX.layout, mode=QO_layout_transpose))
+            if mX is not None
+            else None
             for mX in (mO, mdO)
         ]
 
@@ -190,13 +194,15 @@ class FlashAttentionBackwardPreprocess:
         if const_expr(self.pack_gqa):
             mO, mdO = [
                 pack_gqa_layout(mX, self.qhead_per_kvhead, self.nheads_kv, head_idx=2)
+                if mX is not None
+                else None
                 for mX in (mO, mdO)
             ]
-            mPdPsum, mLSE, mLSElog2, mdLSE = [
+            mLSE, mdLSE = [
                 pack_gqa_layout(mX, self.qhead_per_kvhead, self.nheads_kv, head_idx=1)
                 if mX is not None
                 else None
-                for mX in (mPdPsum, mLSE, mLSElog2, mdLSE)
+                for mX in (mLSE, mdLSE)
             ]
 
         # mO: (s, d, h, b) or (total, d, h)
@@ -215,14 +221,17 @@ class FlashAttentionBackwardPreprocess:
             num_batch=num_batch,
             num_splits=1,
             seqlen_k=0,
-            headdim=mO.shape[1],
+            headdim=0,
+            headdim_v=mO.shape[1],
             total_q=cute.size(mO.shape[0])
             if const_expr(mCuSeqlensQ is not None)
             else cute.size(mO.shape[0]) * cute.size(mO.shape[3]),
             tile_shape_mn=(self.tile_m, 1),
             mCuSeqlensQ=mCuSeqlensQ,
             mSeqUsedQ=mSeqUsedQ,
-            qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+            qhead_per_kvhead_packgqa=(
+                self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+            ),
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
         )
 
@@ -286,18 +295,31 @@ class FlashAttentionBackwardPreprocess:
             # ///////////////////////////////////////////////////////////////////////////////
             # Get the appropriate tiles for this thread block.
             # ///////////////////////////////////////////////////////////////////////////////
-            seqlen_static = mO.shape[0] if const_expr(not self.pack_gqa) else mO.shape[0][1]
+            seqlen_static = (
+                mO.shape[0] if const_expr(not self.pack_gqa) else mO.shape[0][1]
+            )
             seqlen = SeqlenInfo.create(
                 batch_idx, seqlen_static, mCuSeqlensQ, mSeqUsedQ, tile=self.tile_m
+            )
+            # Packed scratch stores one row per query head for each token.
+            rows_per_token = self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+            row_offset = sequence_row_offset(
+                seqlen.offset,
+                batch_idx,
+                rows_per_token,
+                self.tile_m,
+                padded=self.use_padded_offsets,
             )
             # (seqlen, dv)
             mO_cur, mdO_cur = [
                 seqlen.offset_batch(mX, batch_idx, dim=3)[None, None, head_idx] for mX in (mO, mdO)
             ]
-            mPdPsum_cur = seqlen.offset_batch(
-                mPdPsum, batch_idx, dim=2, padded=self.use_padded_offsets
-            )[None, head_idx]
-            headdim = mO_cur.shape[1]
+            mPdPsum_cur = (
+                mPdPsum[None, head_idx, batch_idx]
+                if const_expr(not seqlen.has_cu_seqlens)
+                else offset_rows(mPdPsum[None, head_idx], row_offset)
+            )
+            head_dim = mO_cur.shape[1]
             seqlen_q = (
                 seqlen.seqlen
                 if const_expr(not self.pack_gqa)
@@ -326,7 +348,7 @@ class FlashAttentionBackwardPreprocess:
             t0OcO = gmem_thr_copy_O.get_slice(0).partition_S(cO)
             tOpO = None
             if const_expr(self.check_hdim_oob):
-                tOpO = copy_utils.predicate_k(tOcO, limit=headdim)
+                tOpO = copy_utils.predicate_k(tOcO, limit=head_dim)
             # Each copy uses the predicate sliced to the current m (see loop below).
             copy = copy_utils.copy
 
@@ -342,7 +364,7 @@ class FlashAttentionBackwardPreprocess:
                 if t0OcO[0, m, 0][0] < seqlen_limit - tOcO[0][0]:
                     # The predicate carries a CPY_M mode (broadcast over m); slice it to the
                     # current m so its shape matches the m-sliced copy source. Otherwise the
-                    # vectorized copy atom's predicate-shape verification fails when head_dim_v
+                    # vectorized copy atom's predicate-shape verification fails when head_dim
                     # is not a multiple of the copy-atom width (e.g. 72, 104).
                     tOpO_cur = tOpO[None, m, None] if const_expr(tOpO is not None) else None
                     copy(tOgO[None, m, None], tOrO[None, m, None], pred=tOpO_cur)
@@ -378,17 +400,18 @@ class FlashAttentionBackwardPreprocess:
                         PdPsum_val = PdP_sum[m]
                         if const_expr(mdLSE is not None):
                             PdPsum_val -= gdLSE[row]
-                    gPdPsum[row] = PdPsum_val
+                    # Without padded per-sequence offsets there is no slack past seqlen: the
+                    # zero-filled tail would alias the next sequence (or fall off the buffer).
+                    if const_expr(self.use_padded_offsets) or row < seqlen_limit:
+                        gPdPsum[row] = PdPsum_val
 
             # Clear dQaccum
             if const_expr(mdQaccum is not None):
-                mdQaccum_cur = seqlen.offset_batch(
-                    mdQaccum,
-                    batch_idx,
-                    dim=2,
-                    padded=self.use_padded_offsets,
-                    multiple=self.head_dim_padded,
-                )[None, head_idx]
+                mdQaccum_cur = (
+                    mdQaccum[None, head_idx, batch_idx]
+                    if const_expr(not seqlen.has_cu_seqlens)
+                    else offset_rows(mdQaccum[None, head_idx], row_offset * self.head_dim_padded)
+                )
                 blkdQaccum_shape = (self.tile_m * self.head_dim_padded,)
                 gdQaccum = cute.local_tile(mdQaccum_cur, blkdQaccum_shape, (m_block,))
                 gmem_thr_copy_dQaccum = gmem_tiled_copy_dQaccum.get_slice(tidx)
@@ -400,10 +423,16 @@ class FlashAttentionBackwardPreprocess:
             LOG2_E = math.log2(math.e)
             lse_log2 = lse * LOG2_E if lse != -Float32.inf else 0.0
             if const_expr(mLSElog2 is not None):
-                mLSElog2_cur = seqlen.offset_batch(
-                    mLSElog2, batch_idx, dim=2, padded=self.use_padded_offsets
-                )[None, head_idx]
+                mLSElog2_cur = (
+                    mLSElog2[None, head_idx, batch_idx]
+                    if const_expr(not seqlen.has_cu_seqlens)
+                    else offset_rows(mLSElog2[None, head_idx], row_offset)
+                )
                 gLSElog2 = cute.local_tile(mLSElog2_cur, (self.tile_m,), (m_block,))
-                LOG2_E = math.log2(math.e)
-                if tidx < seqlen_q_rounded - m_block * self.tile_m:
+                # Without padded per-sequence offsets there is no slack past seqlen: the
+                # +inf tail would alias the next sequence's rows (or fall off the buffer).
+                seqlen_q_stored = (
+                    seqlen_q_rounded if const_expr(self.use_padded_offsets) else seqlen_q
+                )
+                if tidx < seqlen_q_stored - m_block * self.tile_m:
                     gLSElog2[tidx] = lse_log2

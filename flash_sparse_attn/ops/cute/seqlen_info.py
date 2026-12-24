@@ -63,6 +63,28 @@ class SeqlenInfo:
             return cute.domain_offset(idx, mT)
 
 
+def sequence_row_offset(
+    token_offset: Int32,
+    batch_idx: Int32,
+    rows_per_token: cutlass.Constexpr[int],
+    tile_rows: cutlass.Constexpr[int],
+    padded: cutlass.Constexpr[bool] = True,
+) -> Int32:
+    """Offset of a varlen sequence, in storage rows, in a scratch buffer (LSE_log2, dPsum,
+    dQaccum) that holds ``rows_per_token`` rows per token: the SM100 backward's pack_gqa folds
+    the query heads of a KV head into the rows (NOTE [bwd pack_gqa] in pack_gqa.py).
+    ``token_offset`` is the sequence's cu_seqlens offset; it is scaled before the per-sequence
+    padding (``padded``: every sequence starts on a ``tile_rows`` boundary, as
+    ``SeqlenInfo.offset_padded``)."""
+    row_offset = token_offset if const_expr(rows_per_token == 1) else token_offset * rows_per_token
+    if const_expr(padded):
+        # Add divby so that the compiler knows the alignment when moving by the offset
+        row_offset = cute.assume(
+            (row_offset + batch_idx * tile_rows) // tile_rows * tile_rows, divby=tile_rows
+        )
+    return row_offset
+
+
 @dataclass(frozen=True)
 class SeqlenInfoQK:
     offset_q: Int32
@@ -194,7 +216,11 @@ class SeqlenInfoQK:
         ragged: cutlass.Constexpr[bool] = False,
         multiple: int = 1,
     ) -> cute.Tensor:
-        """Seqlen must be the first dimension of mK"""
+        """Seqlen must be the first dimension of mK.
+
+        ragged: mK was built with flash_sparse_attn.ops.cute.copy_utils.create_ragged_tensor_for_tma_store
+        (as offset_batch_Q's ragged mQ).
+        """
         if const_expr(not ragged):
             if const_expr(not self.has_cu_seqlens_k):
                 idx = (None,) * dim + (batch_idx,) + (None,) * (cute.rank(mK) - 1 - dim)
@@ -216,6 +242,18 @@ class SeqlenInfoQK:
                 mK, offset_k, self.seqlen_k, ragged_dim=0, ptr_shift=True
             )
 
+    def get_row_threshold_log2(
+        self, softmax_threshold: Float32, q_idx: Int32, is_causal: cutlass.Constexpr[bool],
+    ) -> Float32:
+        """Scale the skip threshold by the visible key count for one logical query."""
+        visible_len = (
+            cutlass.max(q_idx + self.seqlen_k - self.seqlen_q + 1, 1)
+            if const_expr(is_causal)
+            else cutlass.max(self.seqlen_k, 1)
+        )
+        threshold = cutlass.max(cutlass.min(softmax_threshold / Float32(visible_len), 1.0), 0.0)
+        return cute.math.log2(threshold, fastmath=True)
+
     def get_softmax_threshold(
         self,
         softmax_threshold: Float32,
@@ -235,13 +273,7 @@ class SeqlenInfoQK:
             q_idx = m_block * tile_m + tScS_mn[r, 0][0]
             if const_expr(qhead_per_kvhead_packgqa > 1):
                 q_idx = q_idx // qhead_per_kvhead_packgqa
-            visible_len = (
-                cutlass.max(q_idx + self.seqlen_k - self.seqlen_q + 1, 1)
-                if const_expr(is_causal)
-                else cutlass.max(self.seqlen_k, 1)
-            )
-            threshold = cutlass.max(cutlass.min(softmax_threshold / Float32(visible_len), 1.0), 0.0)
-            softmax_threshold_log2[r] = cute.math.log2(threshold, fastmath=True)
+            softmax_threshold_log2[r] = self.get_row_threshold_log2(softmax_threshold, q_idx, is_causal)
         return softmax_threshold_log2
 
 

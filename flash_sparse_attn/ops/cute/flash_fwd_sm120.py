@@ -7,15 +7,13 @@
 # FlashAttentionForwardSm80 and overrides the SMEM capacity check accordingly.
 
 import cutlass
-import cutlass.utils as utils_basic
-from cutlass.base_dsl.arch import Arch
+from cutlass.cutlass_dsl import Arch
 
-from flash_sparse_attn.ops.cute.flash_fwd import (
-    FlashAttentionForwardSm80,
-    FlashSparseAttentionForwardSm80,
-)
+from flash_sparse_attn.ops.cute.compat import get_smem_capacity_in_bytes
+from flash_sparse_attn.ops.cute.flash_fwd import FlashAttentionForwardSm80, FlashSparseAttentionForwardSm80
 
 
+# NOTE: only for sync
 class FlashAttentionForwardSm120(FlashAttentionForwardSm80):
     def __init__(self, *args, **kwargs):
         """Force SM80 code paths while the DSL still targets the resident SM120 GPU."""
@@ -26,6 +24,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardSm80):
     def can_implement(
         dtype,
         head_dim,
+        head_dim_v,
         tile_m,
         tile_n,
         num_stages,
@@ -41,6 +40,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardSm80):
             return False
         if head_dim % 8 != 0:
             return False
+        if head_dim_v % 8 != 0:
+            return False
         if tile_n % 16 != 0:
             return False
         if num_threads % 32 != 0:
@@ -48,13 +49,13 @@ class FlashAttentionForwardSm120(FlashAttentionForwardSm80):
         # Shared memory usage: Q tile + (K tile + V tile)
         smem_usage_Q = tile_m * head_dim * 2
         smem_usage_K = tile_n * head_dim * num_stages * 2
-        smem_usage_V = tile_n * head_dim * num_stages * 2
+        smem_usage_V = tile_n * head_dim_v * num_stages * 2
         smem_usage_QV = (
             (smem_usage_Q + smem_usage_V) if not Q_in_regs else max(smem_usage_Q, smem_usage_V)
         )
         smem_usage = smem_usage_QV + smem_usage_K
         # SM120 has 99 KB shared memory (vs 163 KB on SM80)
-        smem_capacity = utils_basic.get_smem_capacity_in_bytes("sm_120")
+        smem_capacity = get_smem_capacity_in_bytes("sm_120")
         if smem_usage > smem_capacity:
             return False
         if (tile_m * 2) % num_threads != 0:
@@ -100,7 +101,7 @@ class FlashSparseAttentionForwardSm120(FlashSparseAttentionForwardSm80):
         )
         smem_usage = smem_usage_QV + smem_usage_K
         # SM120 has 99 KB shared memory (vs 163 KB on SM80)
-        smem_capacity = utils_basic.get_smem_capacity_in_bytes("sm_120")
+        smem_capacity = get_smem_capacity_in_bytes("sm_120")
         if smem_usage > smem_capacity:
             return False
         if (tile_m * 2) % num_threads != 0:
