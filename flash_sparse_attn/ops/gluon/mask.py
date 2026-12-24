@@ -69,19 +69,17 @@ def apply_mask(
     window_size_left: gl.tensor,
     window_size_right: gl.tensor,
     window_size_near: gl.tensor,
-    MASK_SEQLEN: gl.constexpr,
+    MASK_SEQLEN_Q: gl.constexpr,
+    MASK_SEQLEN_K: gl.constexpr,
     MASK_CAUSAL: gl.constexpr,
     MASK_LOCAL: gl.constexpr,
-    MASK_SINK: gl.constexpr,
-    TILE_M: gl.constexpr,
-    TILE_N: gl.constexpr,
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr,
     SWAP_AB: gl.constexpr,
 ) -> gl.tensor:
     """
     Apply seqlen, causal, and local masks to the attention scores.
 
-    :param acc_S: attention scores of shape [BLOCK_M, BLOCK_N]
+    :param acc_S: scores in [TILE_M, TILE_N] order or [TILE_N, TILE_M] when SWAP_AB
     :type acc_S: tensor
     :param m_block: current block index along the M dimension
     :type m_block: tensor
@@ -103,34 +101,33 @@ def apply_mask(
     :type window_size_right: tensor
     :param window_size_near: near-diagonal local token count
     :type window_size_near: tensor
-    :param MASK_SEQLEN: boolean flag indicating if seqlen masking should be applied
-    :type MASK_SEQLEN: bool
+    :param MASK_SEQLEN_Q: whether to mask positions beyond the query length
+    :type MASK_SEQLEN_Q: bool
+    :param MASK_SEQLEN_K: whether to mask positions beyond the key length
+    :type MASK_SEQLEN_K: bool
     :param MASK_CAUSAL: boolean flag indicating if causal masking should be applied
     :type MASK_CAUSAL: bool
-    :param MASK_LOCAL: boolean flag indicating if local masking should be applied
+    :param MASK_LOCAL: whether to apply the near, distant and sink windows
     :type MASK_LOCAL: bool
-    :param MASK_SINK: boolean flag indicating if sink masking should be applied
-    :type MASK_SINK: bool
-    :param TILE_M: tile size along the M dimension
-    :type TILE_M: int
-    :param TILE_N: tile size along the N dimension
-    :type TILE_N: int
     :param QHEAD_PER_KVHEAD_PACKGQA: ratio of query heads to key/value heads for packed GQA
     :type QHEAD_PER_KVHEAD_PACKGQA: int
     :param SWAP_AB: boolean flag indicating if query and key dimensions are swapped
     :type SWAP_AB: bool
 
-    :return acc_S: masked attention scores of shape [BLOCK_M, BLOCK_N]
+    :return acc_S: scores with masked positions set to negative infinity
     """
     gl.static_assert(
         not SWAP_AB or QHEAD_PER_KVHEAD_PACKGQA == 1,
         "SWAP_AB with PackGQA > 1 is not supported",
     )
-    if not (MASK_SEQLEN or MASK_CAUSAL or MASK_LOCAL or MASK_SINK):
+    if not (MASK_SEQLEN_Q or MASK_SEQLEN_K or MASK_CAUSAL or MASK_LOCAL):
         return acc_S
 
+    TILE_M: gl.constexpr = acc_S.shape[1 if SWAP_AB else 0]
+    TILE_N: gl.constexpr = acc_S.shape[0 if SWAP_AB else 1]
     mask_atom: gl.constexpr = get_mask_atom_stride(acc_S.type.layout)[0]
     mask_stride: gl.constexpr = get_mask_atom_stride(acc_S.type.layout)[1]
+
     mask_cols: gl.constexpr = mask_stride * (32 // mask_atom)
     m_block_start = m_block * TILE_M
     q_base = m_block_start // QHEAD_PER_KVHEAD_PACKGQA
@@ -154,42 +151,36 @@ def apply_mask(
 
     col_base = offs_col % mask_stride // mask_atom * mask_atom + offs_col // mask_cols * mask_cols
 
-    if MASK_LOCAL or MASK_SINK:
-        mask = gl.full(acc_S.shape, 0, gl.uint32, acc_S.type.layout)
-        if MASK_LOCAL:
-            if SWAP_AB:
-                col_limit_min = col_limit_causal
-                col_limit_max = col_limit_min + window_size_near
-                mask |= make_interval_mask(
-                    col_limit_min, col_limit_max, col_base, mask_atom, mask_stride
-                )
-                col_limit_min = col_limit_max + window_size_right
-                col_limit_max = col_limit_min + window_size_left
-            else:
-                col_limit_max = col_limit_causal
-                col_limit_min = col_limit_max - window_size_near
-                mask |= make_interval_mask(
-                    col_limit_min, col_limit_max, col_base, mask_atom, mask_stride
-                )
-                col_limit_max = col_limit_min - window_size_right
-                col_limit_min = col_limit_max - window_size_left
-            mask |= make_interval_mask(
-                col_limit_min, col_limit_max, col_base, mask_atom, mask_stride
+    if MASK_LOCAL:
+        # The near and distant bands extend in opposite directions for Q and K columns.
+        if SWAP_AB:
+            near_min = col_limit_causal
+            near_max = near_min + window_size_near
+            window_min = near_max + window_size_right
+            window_max = window_min + window_size_left
+        else:
+            near_max = col_limit_causal
+            near_min = near_max - window_size_near
+            window_max = near_min - window_size_right
+            window_min = window_max - window_size_left
+
+        mask = make_interval_mask(near_min, near_max, col_base, mask_atom, mask_stride)
+        mask |= make_interval_mask(window_min, window_max, col_base, mask_atom, mask_stride)
+
+        # The causal sink is a prefix of keys, including when keys are rows.
+        if SWAP_AB:
+            mask |= gl.where(
+                k_idx < window_size_sink - k_base,
+                ~make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride),
+                0,
             )
-        if MASK_SINK:
-            if SWAP_AB:
-                mask |= gl.where(
-                    k_idx < window_size_sink - k_base,
-                    ~make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride),
-                    0,
-                )
-            else:
-                mask |= make_prefix_mask(
-                    gl.minimum(col_limit_causal, window_size_sink - k_base),
-                    col_base,
-                    mask_atom,
-                    mask_stride,
-                )
+        else:
+            mask |= make_prefix_mask(
+                gl.minimum(col_limit_causal, window_size_sink - k_base),
+                col_base,
+                mask_atom,
+                mask_stride,
+            )
     elif MASK_CAUSAL:
         mask = make_prefix_mask(col_limit_causal, col_base, mask_atom, mask_stride)
         if SWAP_AB:
@@ -197,8 +188,11 @@ def apply_mask(
     else:
         mask = gl.full(acc_S.shape, 0xFFFFFFFF, gl.uint32, acc_S.type.layout)
 
-    if MASK_SEQLEN:
+    mask_seqlen_col: gl.constexpr = MASK_SEQLEN_Q if SWAP_AB else MASK_SEQLEN_K
+    mask_seqlen_row: gl.constexpr = MASK_SEQLEN_K if SWAP_AB else MASK_SEQLEN_Q
+    if mask_seqlen_col:
         mask &= make_prefix_mask(col_limit, col_base, mask_atom, mask_stride)
+    if mask_seqlen_row:
         mask = gl.where(row_valid, mask, 0)
 
     mask_bit = (1 << ((offs_col % mask_cols) // mask_stride * mask_atom + offs_col % mask_atom)).to(

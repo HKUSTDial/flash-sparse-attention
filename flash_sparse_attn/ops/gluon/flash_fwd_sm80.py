@@ -8,12 +8,18 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from flash_sparse_attn.ops.gluon.scheduler import (
-    AttnFwdGridIndex,
+    AttnFwdWork,
     AttnFwdConfig,
     AttnFwdBlockScheduler,
     AttnFwdPointerScheduler,
     AttnMaskScheduler,
-    SoftmaxScheduler,
+    AttnSoftmaxScheduler,
+)
+from flash_sparse_attn.ops.gluon.softmax import (
+    compute_p,
+    accumulate_row_sum,
+    rescale_o,
+    reduce_pred,
 )
 
 from flash_sparse_attn.ops.gluon.assert_inputs import assert_fwd_inputs
@@ -31,9 +37,10 @@ from flash_sparse_attn.ops.gluon.flash_fwd_combine import _flash_attn_fwd_combin
 @gluon.jit
 def _fwd_inner_sm80_kernel(
     config: AttnFwdConfig,
+    work: AttnFwdWork,
     ptrs_sched: AttnFwdPointerScheduler,
     mask_sched: AttnMaskScheduler,
-    softmax_sched: SoftmaxScheduler,
+    softmax_sched: AttnSoftmaxScheduler,
     sQ,
     sK,
     sV,
@@ -41,14 +48,10 @@ def _fwd_inner_sm80_kernel(
     row_sum,
     acc_O,
     n_block,
-    n_block_min,
+    next_n_block,
     k_stage,
-    IS_FIRST: gl.constexpr = False,
-    IS_MASK: gl.constexpr = False,
-    MASK_SEQLEN: gl.constexpr = False,
-    MASK_CAUSAL: gl.constexpr = False,
-    MASK_LOCAL: gl.constexpr = False,
-    MASK_SINK: gl.constexpr = False,
+    is_first,
+    has_next,
 ):
     # MMA operand layouts
     mma_s_lhs_layout: gl.constexpr = gl.DotOperandLayout(
@@ -73,18 +76,18 @@ def _fwd_inner_sm80_kernel(
     )
 
     # TODO: Support a CTA-uniform issue predicate for both copy and commit_group to reduce empty copy in last iteration.
-    # prefetch_mask = n_block > n_block_min
 
     # Wait for Q and K
     async_copy.wait_group(1)
     gl.barrier()
 
     # Load next K
-    gK_next = ptrs_sched.make_k_ptrs(config, n_block - 1)
+    pK_next = ptrs_sched.make_k_predicate(config, work, next_n_block, is_first=False, mask=has_next)
+    gK_next = ptrs_sched.make_k_ptrs(config, work, next_n_block)
     async_copy.async_load(
         sK.index(1 - k_stage),
         gK_next,
-        mask=n_block > n_block_min,
+        mask=pK_next,
         cache_modifier=".cg",
         eviction_policy="evict_first",
     )
@@ -102,40 +105,32 @@ def _fwd_inner_sm80_kernel(
         rhs_layout=mma_s_rhs_layout,
     )
 
-    if IS_MASK:
-        # Apply mask to S
-        acc_S = mask_sched.apply_mask(
-            acc_S,
-            n_block,
-            config.mma_s_row_m_offs(),
-            config.mma_s_col_n_offs(),
-            MASK_SEQLEN=MASK_SEQLEN,
-            MASK_CAUSAL=MASK_CAUSAL,
-            MASK_LOCAL=MASK_LOCAL,
-            MASK_SINK=MASK_SINK,
-        )
+    # Apply mask to S
+    acc_S = mask_sched.apply_mask(config, work, acc_S, n_block)
 
-    if not config.IS_SPARSE or IS_FIRST:
-        is_skip: gl.constexpr = False
-        row_max_curr: gl.constexpr = None
+    row_max_curr = gl.max(acc_S, axis=1)
+    if config.IS_SPARSE:
+        row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
+        is_skip = ~is_first & reduce_pred(row_predicates, SCOPE="warp")
     else:
-        # Determine skip condition
-        is_skip, row_max_curr = softmax_sched.score_skip(
-            acc_S, row_max, row_sum, config.get_softmax_threshold_log2(), PRED_SCOPE="warp"
-        )
+        is_skip: gl.constexpr = False
 
     # Wait for V
     async_copy.wait_group(1)
     gl.barrier()
 
+    # TODO: recheck sparse local with ConSan once it stops inserting CTA barriers
+    # around the warp-conditional sV loads in gemm_rs.
+    # https://github.com/triton-lang/triton/issues/13258
     if not is_skip:
         # Apply online softmax
-        rP, row_max, row_sum, row_scale = softmax_sched.online_softmax(
-            acc_S, row_max, row_sum, row_max_curr=row_max_curr, CHECK_INF=IS_MASK
-        )
+        row_max, safe_max, row_scale = softmax_sched.update_row_scale(row_max, row_max_curr)
+        rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
+        rP = compute_p(rPlog2)
+        row_sum = accumulate_row_sum(row_sum, rP, row_scale)
 
         # Rescale O accumulator
-        acc_O = softmax_sched.rescale_o(acc_O, row_scale)
+        acc_O = rescale_o(acc_O, row_scale)
 
         # Compute O
         acc_O = gemm_rs(
@@ -148,11 +143,12 @@ def _fwd_inner_sm80_kernel(
     gl.barrier()
 
     # Load next V
-    gV_next = ptrs_sched.make_v_ptrs(config, n_block - 1)
+    pV_next = ptrs_sched.make_v_predicate(config, work, next_n_block, is_first=False, mask=has_next)
+    gV_next = ptrs_sched.make_v_ptrs(config, work, next_n_block)
     async_copy.async_load(
         sV,
         gV_next,
-        mask=n_block > n_block_min,
+        mask=pV_next,
         cache_modifier=".cg",
         eviction_policy="evict_first",
     )
@@ -273,35 +269,15 @@ def _fwd_sm80_kernel(
         instr_shape=[16, 8],
     )
 
-    # Create grid index
-    grid_idx = AttnFwdGridIndex.create(
-        num_heads=num_heads,
-        NUM_SPLITS=NUM_SPLITS,
-        QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
-        PACK_GQA=PACK_GQA,
-        IS_SPLIT_KV=IS_SPLIT_KV,
-        IS_LPT=not PACK_GQA and not IS_SPLIT_KV,
-    )
-
-    # Load window sizes
-    window_size_sink, window_size_left, window_size_right, window_size_near = (
-        grid_idx.load_window_sizes(mWindowSizes, stride_wh, IS_LOCAL=IS_LOCAL)
-    )
-
     # Create config
     config = AttnFwdConfig.create(
-        batch_idx=grid_idx.batch_idx,
-        head_idx=grid_idx.head_idx,
-        head_kv_idx=grid_idx.head_kv_idx,
-        split_idx=grid_idx.split_idx,
-        m_block=grid_idx.m_block,
         softmax_scale=softmax_scale,
         softmax_threshold=softmax_threshold,
-        window_size_sink=window_size_sink,
-        window_size_left=window_size_left,
-        window_size_right=window_size_right,
-        window_size_near=window_size_near,
+        window_sizes=mWindowSizes,
+        stride_wh=stride_wh,
+        QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
         head_dim=head_dim,
+        num_heads=num_heads,
         cu_seqlens_q=mCuSeqlensQ,
         cu_seqlens_k=mCuSeqlensK,
         seqused_q=mSeqUsedQ,
@@ -311,7 +287,7 @@ def _fwd_sm80_kernel(
         copy_q_layout=copy_q_layout,
         copy_k_layout=copy_k_layout,
         copy_v_layout=copy_v_layout,
-        copy_o_layout=copy_o_layout,
+        copy_o_layout=mma_o_layout if IS_SPLIT_KV else copy_o_layout,
         mma_s_layout=mma_s_layout,
         mma_o_layout=mma_o_layout,
         PACK_GQA=PACK_GQA,
@@ -320,6 +296,8 @@ def _fwd_sm80_kernel(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        EVEN_M=EVEN_M,
+        EVEN_N=EVEN_N,
         IS_CAUSAL=IS_CAUSAL,
         IS_LOCAL=IS_LOCAL,
         IS_SPARSE=IS_SPARSE,
@@ -330,13 +308,15 @@ def _fwd_sm80_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Create work
+    work = config.get_work(IS_LPT=not PACK_GQA and not IS_SPLIT_KV)
+
     # Early exit if the m_block is outside the sequence
-    if config.is_m_empty():
+    if config.is_m_empty(work):
         return
 
     # Create pointer scheduler
     ptrs_sched = AttnFwdPointerScheduler.create(
-        config=config,
         Q=mQ,
         K=mK,
         V=mV,
@@ -361,31 +341,29 @@ def _fwd_sm80_kernel(
     )
 
     # Create block scheduler
-    block_sched = AttnFwdBlockScheduler.create(config)
-
-    # Create mask scheduler
-    mask_sched = AttnMaskScheduler.create(config)
-
-    # Create softmax scheduler
-    softmax_sched = SoftmaxScheduler.create(config)
+    block_sched = AttnFwdBlockScheduler.create(config, work)
 
     # Early exit if no n_blocks to process
     if block_sched.is_n_empty():
         empty_o = gl.zeros(
             [TILE_M, TILE_K],
             mOut.dtype.element_ty,
-            config.mma_o_layout if config.IS_SPLIT_KV else config.copy_o_layout,
+            config.copy_o_layout,
         )
-        if not EVEN_M:
-            pO = ptrs_sched.make_out_predicate(config)
-        gO = ptrs_sched.make_out_ptrs(config)
-        gl.store(gO, empty_o, mask=pO if not EVEN_M else None)
-        empty_lse = gl.full([TILE_M], float("-inf"), mLse.dtype.element_ty, config.mma_s_row_layout)
-        if not EVEN_M:
-            pLSE = ptrs_sched.make_lse_predicate(config)
-        gLSE = ptrs_sched.make_lse_ptrs(config)
-        gl.store(gLSE, empty_lse, mask=pLSE if not EVEN_M else None)
+        pO = ptrs_sched.make_out_predicate(config, work)
+        gO = ptrs_sched.make_out_ptrs(config, work)
+        gl.store(gO, empty_o, mask=pO)
+        empty_lse = gl.full([TILE_M], float("-inf"), mLse.dtype.element_ty, config.mma_o_row_layout)
+        pLSE = ptrs_sched.make_lse_predicate(config, work)
+        gLSE = ptrs_sched.make_lse_ptrs(config, work)
+        gl.store(gLSE, empty_lse, mask=pLSE)
         return
+
+    # Create mask scheduler
+    mask_sched = AttnMaskScheduler.create(config, work, block_sched)
+
+    # Create softmax scheduler
+    softmax_sched = AttnSoftmaxScheduler.create(config, work, block_sched.num_n_blocks)
 
     # Allocate shared memory
     sQ_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
@@ -425,13 +403,12 @@ def _fwd_sm80_kernel(
     k_stage = gl.to_tensor(0)
 
     # Load Q
-    if not EVEN_M:
-        pQ = ptrs_sched.make_q_predicate(config)
-    gQ = ptrs_sched.make_q_ptrs(config)
+    pQ = ptrs_sched.make_q_predicate(config, work)
+    gQ = ptrs_sched.make_q_ptrs(config, work)
     async_copy.async_load(
         sQ,
         gQ,
-        mask=pQ if not EVEN_M else None,
+        mask=pQ,
         cache_modifier=".ca",
         eviction_policy="evict_last",
     )
@@ -439,17 +416,16 @@ def _fwd_sm80_kernel(
     # Commit Q group
     async_copy.commit_group()
 
-    # First iteration with seqlen masking
-    n_block_max = block_sched.n_block_max - 1
+    # Prime the K/V pipeline
+    n_block = block_sched.get_n_block(0)
 
     # Load K
-    if not EVEN_N:
-        pK = ptrs_sched.make_k_predicate(config, block_sched.n_block_max - 1)
-    gK = ptrs_sched.make_k_ptrs(config, block_sched.n_block_max - 1)
+    pK = ptrs_sched.make_k_predicate(config, work, n_block, is_first=True)
+    gK = ptrs_sched.make_k_ptrs(config, work, n_block)
     async_copy.async_load(
         sK.index(k_stage),
         gK,
-        mask=pK if not EVEN_N else None,
+        mask=pK,
         cache_modifier=".cg",
         eviction_policy="evict_first",
     )
@@ -458,13 +434,12 @@ def _fwd_sm80_kernel(
     async_copy.commit_group()
 
     # Load V
-    if not EVEN_N:
-        pV = ptrs_sched.make_v_predicate(config, block_sched.n_block_max - 1)
-    gV = ptrs_sched.make_v_ptrs(config, block_sched.n_block_max - 1)
+    pV = ptrs_sched.make_v_predicate(config, work, n_block, is_first=True)
+    gV = ptrs_sched.make_v_ptrs(config, work, n_block)
     async_copy.async_load(
         sV,
         gV,
-        mask=pV if not EVEN_N else None,
+        mask=pV,
         cache_modifier=".cg",
         eviction_policy="evict_first",
     )
@@ -472,272 +447,40 @@ def _fwd_sm80_kernel(
     # Commit V group
     async_copy.commit_group()
 
-    # Process n_block with seqlen masking
-    row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-        config,
-        ptrs_sched,
-        mask_sched,
-        softmax_sched,
-        sQ,
-        sK,
-        sV,
-        row_max,
-        row_sum,
-        acc_O,
-        n_block_max,
-        block_sched.n_block_min,
-        k_stage,
-        IS_FIRST=True,
-        IS_MASK=IS_CAUSAL or IS_LOCAL or not EVEN_N,
-        MASK_SEQLEN=not EVEN_N,
-        MASK_CAUSAL=IS_CAUSAL,
-        MASK_LOCAL=IS_LOCAL,
-        MASK_SINK=IS_LOCAL,
-    )
-
-    # Toggle the k_stage for the remaining range
-    k_stage = 1 - k_stage
-
-    if IS_CAUSAL or IS_LOCAL:
-        # Process n_blocks with causal masking
-        for n_block in range(
-            n_block_max - 1,
-            block_sched.n_block_max_no_mask - 1,
-            -1,
-        ):
-            row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-                config,
-                ptrs_sched,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                row_max,
-                row_sum,
-                acc_O,
-                n_block,
-                block_sched.n_block_min,
-                k_stage,
-                IS_MASK=True,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=IS_CAUSAL,
-                MASK_LOCAL=IS_LOCAL,
-                MASK_SINK=False,
-            )
-
-            # Toggle the k_stage for the remaining range
-            k_stage = 1 - k_stage
-
-    if not IS_LOCAL and block_sched.n_block_max_no_mask > block_sched.n_block_min:
-        # Process n_blocks without masking
-        for n_block in range(
-            block_sched.n_block_max_no_mask - 1,
-            block_sched.n_block_min - 1,
-            -1,
-        ):
-            row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-                config,
-                ptrs_sched,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                row_max,
-                row_sum,
-                acc_O,
-                n_block,
-                block_sched.n_block_min,
-                k_stage,
-                IS_MASK=False,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=False,
-                MASK_SINK=False,
-            )
-
-            # Toggle the k_stage for the remaining range
-            k_stage = 1 - k_stage
-
-    if IS_LOCAL:
-        if block_sched.n_block_window_max > block_sched.n_block_window_min:
-            # Synchronize to ensure all previous shared-memory reads are complete
-            gl.barrier()
-
-            # Load K
-            gK = ptrs_sched.make_k_ptrs(config, block_sched.n_block_window_max - 1)
-            async_copy.async_load(
-                sK.index(k_stage),
-                gK,
-                cache_modifier=".cg",
-                eviction_policy="evict_first",
-            )
-
-            # Commit K group
-            async_copy.commit_group()
-
-            # Load V
-            gV = ptrs_sched.make_v_ptrs(config, block_sched.n_block_window_max - 1)
-            async_copy.async_load(sV, gV, cache_modifier=".cg", eviction_policy="evict_first")
-
-            # Commit V group
-            async_copy.commit_group()
-
-            # Process n_blocks with local right masking
-            for n_block in range(
-                block_sched.n_block_window_max - 1,
-                block_sched.n_block_window_max_no_mask - 1,
-                -1,
-            ):
-                row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-                    config,
-                    ptrs_sched,
-                    mask_sched,
-                    softmax_sched,
-                    sQ,
-                    sK,
-                    sV,
-                    row_max,
-                    row_sum,
-                    acc_O,
-                    n_block,
-                    block_sched.n_block_window_min,
-                    k_stage,
-                    IS_MASK=True,
-                    MASK_SEQLEN=False,
-                    MASK_CAUSAL=False,
-                    MASK_LOCAL=True,
-                    MASK_SINK=False,
-                )
-
-                # Toggle the k_stage for the remaining range
-                k_stage = 1 - k_stage
-
-            # Process n_blocks without masking
-            for n_block in range(
-                block_sched.n_block_window_max_no_mask - 1,
-                block_sched.n_block_window_min_no_mask - 1,
-                -1,
-            ):
-                row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-                    config,
-                    ptrs_sched,
-                    mask_sched,
-                    softmax_sched,
-                    sQ,
-                    sK,
-                    sV,
-                    row_max,
-                    row_sum,
-                    acc_O,
-                    n_block,
-                    block_sched.n_block_window_min,
-                    k_stage,
-                    IS_MASK=False,
-                    MASK_SEQLEN=False,
-                    MASK_CAUSAL=False,
-                    MASK_LOCAL=False,
-                    MASK_SINK=False,
-                )
-
-                # Toggle the k_stage for the remaining range
-                k_stage = 1 - k_stage
-
-            # Process n_blocks with local left masking
-            for n_block in range(
-                block_sched.n_block_window_min_no_mask - 1,
-                block_sched.n_block_window_min - 1,
-                -1,
-            ):
-                row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-                    config,
-                    ptrs_sched,
-                    mask_sched,
-                    softmax_sched,
-                    sQ,
-                    sK,
-                    sV,
-                    row_max,
-                    row_sum,
-                    acc_O,
-                    n_block,
-                    block_sched.n_block_window_min,
-                    k_stage,
-                    IS_MASK=True,
-                    MASK_SEQLEN=False,
-                    MASK_CAUSAL=False,
-                    MASK_LOCAL=True,
-                    MASK_SINK=False,
-                )
-
-                # Toggle the k_stage for the remaining range
-                k_stage = 1 - k_stage
-
-        if block_sched.n_block_sink_max > block_sched.n_block_sink_min:
-            # Synchronize to ensure all previous shared-memory reads are complete
-            gl.barrier()
-
-            # Load K
-            gK = ptrs_sched.make_k_ptrs(config, block_sched.n_block_sink_max - 1)
-            async_copy.async_load(
-                sK.index(k_stage),
-                gK,
-                cache_modifier=".cg",
-                eviction_policy="evict_first",
-            )
-
-            # Commit K group
-            async_copy.commit_group()
-
-            # Load V
-            gV = ptrs_sched.make_v_ptrs(config, block_sched.n_block_sink_max - 1)
-            async_copy.async_load(sV, gV, cache_modifier=".cg", eviction_policy="evict_first")
-
-            # Commit V group
-            async_copy.commit_group()
-
-            # Process n_blocks with prefix-sink masking
-            for n_block in range(
-                block_sched.n_block_sink_max - 1,
-                block_sched.n_block_sink_min - 1,
-                -1,
-            ):
-                row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-                    config,
-                    ptrs_sched,
-                    mask_sched,
-                    softmax_sched,
-                    sQ,
-                    sK,
-                    sV,
-                    row_max,
-                    row_sum,
-                    acc_O,
-                    n_block,
-                    block_sched.n_block_sink_min,
-                    k_stage,
-                    IS_MASK=True,
-                    MASK_SEQLEN=False,
-                    MASK_CAUSAL=False,
-                    MASK_LOCAL=True,
-                    MASK_SINK=True,
-                )
-
-                # Toggle the k_stage for the remaining range
-                k_stage = 1 - k_stage
+    # Process n_block
+    for iter in range(block_sched.num_n_blocks):
+        row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
+            config,
+            work,
+            ptrs_sched,
+            mask_sched,
+            softmax_sched,
+            sQ,
+            sK,
+            sV,
+            row_max,
+            row_sum,
+            acc_O,
+            block_sched.get_n_block(iter),
+            block_sched.get_n_block(iter + 1),
+            k_stage,
+            is_first=iter == 0,
+            has_next=iter + 1 < block_sched.num_n_blocks,
+        )
+        k_stage = 1 - k_stage
 
     # Finalize softmax
-    row_scale, lse = softmax_sched.finalize(row_max, row_sum, IS_LOG2=IS_SPLIT_KV)
+    row_scale = AttnSoftmaxScheduler.finalize_scale(config, row_sum)
+    rLSE = AttnSoftmaxScheduler.finalize_lse(config, row_max, row_sum)
 
     # Store LSE
-    if not EVEN_M:
-        pLSE = ptrs_sched.make_lse_predicate(config)
-    gLSE = ptrs_sched.make_lse_ptrs(config)
-    gl.store(gLSE, lse, mask=pLSE if not EVEN_M else None)
+    pLSE = ptrs_sched.make_lse_predicate(config, work)
+    gLSE = ptrs_sched.make_lse_ptrs(config, work)
+    rLSE = gl.convert_layout(rLSE, config.mma_o_row_layout)
+    gl.store(gLSE, rLSE, mask=pLSE)
 
     # Finalize rescale
-    acc_O = softmax_sched.rescale_o(acc_O, row_scale)
+    acc_O = rescale_o(acc_O, row_scale)
 
     # Store O
     if IS_SPLIT_KV:
@@ -746,10 +489,9 @@ def _fwd_sm80_kernel(
         sQ.store(acc_O.to(sQ.dtype))
         gl.barrier()
         rO = sQ.load(config.copy_o_layout)
-    if not EVEN_M:
-        pO = ptrs_sched.make_out_predicate(config)
-    gO = ptrs_sched.make_out_ptrs(config)
-    gl.store(gO, rO, mask=pO if not EVEN_M else None)
+    pO = ptrs_sched.make_out_predicate(config, work)
+    gO = ptrs_sched.make_out_ptrs(config, work)
+    gl.store(gO, rO, mask=pO)
 
 
 def _flash_attn_forward_sm80(
