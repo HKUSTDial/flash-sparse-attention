@@ -25,46 +25,14 @@ def _warp_all_asm(outputs, inputs):
 
 @gluon.jit
 def warp_all(predicates):
+    # TODO: replace this inline asm with gl.warp_all once Gluon supports warp-local control flow.
+    # https://github.com/triton-lang/triton/issues/13250
     return gl.inline_asm(
         _warp_all_asm,
         constraints=("=b", "b"),
         args=[predicates],
         result_types=gl.int1,
         is_pure=False,
-    )
-
-
-@gluon.constexpr_function
-def _cta_all_asm(outputs, inputs):
-    (result,) = outputs
-    (predicates,) = inputs
-    instructions = [
-        "{",
-        "    .reg .pred p_local, p_all;",
-        "    setp.eq.u32 p_local, 0, 0;",
-    ]
-    instructions.extend(f"    and.pred p_local, p_local, {predicate};" for predicate in predicates)
-    instructions.extend(
-        [
-            "    bar.red.and.pred p_all, 0, p_local;",
-            f"    selp.u32 {result[0]}, 1, 0, p_all;",
-            "}",
-        ]
-    )
-    return "\n".join(instructions)
-
-
-@gluon.jit
-def cta_all(predicates):
-    return (
-        gl.inline_asm(
-            _cta_all_asm,
-            constraints=("=r", "b"),
-            args=[predicates],
-            result_types=gl.int32,
-            is_pure=False,
-        )
-        != 0
     )
 
 
@@ -83,14 +51,10 @@ def reduce_pred(
 
     :return: boolean indicating whether all predicates in the selected scope are true
     """
-    if SCOPE == "cta":
-        return cta_all(predicates)
-    elif SCOPE == "warp":
+    if SCOPE == "warp":
         return warp_all(predicates)
-    elif SCOPE == "partition":
-        for axis in gl.static_range(len(predicates.shape) - 1, -1, -1):
-            predicates = gl.min(predicates, axis) != 0
-        return predicates
+    elif SCOPE == "cta" or SCOPE == "partition":
+        return gl.all(predicates)
     else:
         return predicates
 
@@ -196,191 +160,85 @@ def check_neginf(
     x: gl.tensor,
 ) -> gl.tensor:
     """
-    Clamp -inf values in the input tensor to -1e6 to avoid NaN issues in subsequent computations.
+    Replace negative infinity with zero for softmax arithmetic.
 
     :param x: input tensor
     :type x: tensor
 
-    :return: tensor with -inf values clamp values below -1e6
+    :return: input tensor with only negative infinity replaced
     """
-    return gl.maximum(x, -1e6)
+    return gl.where(x == float("-inf"), 0.0, x)
 
 
 @gluon.jit
-def online_softmax(
-    acc_S: gl.tensor,
+def update_row_scale(
     row_max: gl.tensor,
-    row_sum: gl.tensor,
+    row_max_curr: gl.tensor,
     scale_log2: gl.tensor,
-    row_max_curr: gl.tensor = None,
     CHECK_INF: gl.constexpr = False,
-    PARTIAL_SUM: gl.constexpr = False,
-) -> tuple[gl.tensor, gl.tensor, gl.tensor, gl.tensor]:
+    RESCALE_THRESHOLD: gl.constexpr = None,
+) -> tuple[gl.tensor, gl.tensor, gl.tensor]:
     """
-    Apply online softmax to acc_S, and update row_max and row_sum.
+    Update the running maximum and the scale for the previous row sum and output.
 
-    :param acc_S: attention scores of shape [TILE_M, TILE_N]
-    :type acc_S: tensor
-    :param row_max: running maximum values per row of shape [TILE_M], init to -inf
+    :param row_max: previous running maximum
     :type row_max: tensor
-    :param row_sum: running sum values per row of shape [TILE_M], init to 0
-    :type row_sum: tensor
-    :param scale_log2: log2 of the scaling factor to be applied to acc_S
-    :type scale_log2: tensor
-    :param row_max_curr: precomputed current row maximum values
+    :param row_max_curr: maximum score per row of the current tile
     :type row_max_curr: tensor
-    :param CHECK_INF: boolean flag indicating if -inf row_max should be clamp values below -1e6
+    :param scale_log2: score scale in log2 units
+    :type scale_log2: tensor
+    :param CHECK_INF: replace -inf only in the arithmetic reference
     :type CHECK_INF: bool
-    :param PARTIAL_SUM: boolean flag indicating if partial sum optimization should be used
-    :type PARTIAL_SUM: bool
+    :param RESCALE_THRESHOLD: log2 increase allowed before rescaling, or None to always rescale
+    :type RESCALE_THRESHOLD: float or None
 
-    :return rP: online softmax probabilities of shape [TILE_M, TILE_N]
-    :return row_max_new: updated running maximum values per row of shape [TILE_M]
-    :return row_sum_new: updated running sum values per row of shape [TILE_M]
-    :return row_scale: scaling factors per row of shape [TILE_M]
+    :return row_max_new: updated running maximum
+    :return safe_max: reference for computing the current probabilities
+    :return row_scale: scale for the previous row sum and output
     """
-    if row_max_curr is None:
-        # Compute current row max
-        row_max_curr = gl.max(acc_S, axis=1)
+    row_max_new = gl.maximum(row_max, row_max_curr)
+    # Keep -inf across fully masked tiles until the first finite score arrives.
+    safe_max = check_neginf(row_max_new) if CHECK_INF else row_max_new
+    delta = (row_max - safe_max) * scale_log2
+    row_scale = exp2(delta)
+    if RESCALE_THRESHOLD is not None:
+        keep_max = delta >= -RESCALE_THRESHOLD
+        row_max_new = gl.where(keep_max, row_max, row_max_new)
+        safe_max = gl.where(keep_max, row_max, safe_max)
+        row_scale = gl.where(keep_max, 1.0, row_scale)
+    return row_max_new, safe_max, row_scale
 
-    # Update row max
-    row_max_new = gl.maximum(row_max_curr, row_max)
 
-    # Avoid exp(-inf - (-inf)) = nan using the finite clamp.
-    if CHECK_INF:
-        row_max_new = check_neginf(row_max_new)
+@gluon.jit
+def accumulate_row_sum(
+    row_sum: gl.tensor,
+    rP: gl.tensor,
+    row_scale: gl.tensor = None,
+) -> gl.tensor:
+    """
+    Accumulate a probability tile or fragment into the running row sum.
 
-    # Compute scaled differences to new row max
-    acc_scale_log2 = (row_max - row_max_new) * scale_log2
+    :param row_sum: running sum of shape [M] or four partial sums of shape [M, 4]
+    :type row_sum: tensor
+    :param rP: FP32 probabilities before conversion to the MMA operand dtype
+    :type rP: tensor
+    :param row_scale: scale for the previous sum, or None if already applied
+    :type row_scale: tensor or None
 
-    # Compute row scale
-    row_scale = exp2(acc_scale_log2)
-
-    # Compute attention weights
-    rP = exp2(acc_S * scale_log2 - row_max_new[:, None] * scale_log2)
-
-    # Update row sum
-    if PARTIAL_SUM:
+    :return: updated row sum
+    """
+    if gl.constexpr(len(row_sum.shape) == 2):
         TILE_M: gl.constexpr = rP.shape[0]
         TILE_N: gl.constexpr = rP.shape[1]
         parts = gl.sum(rP.reshape([TILE_M, TILE_N // 8, 4, 2]).sum(3), 1)
-        scale_parts = gl.convert_layout(row_scale, gl.SliceLayout(1, parts.type.layout))
-        row_sum_new = row_sum * scale_parts[:, None] + parts
+        if row_scale is not None:
+            scale_parts = gl.convert_layout(row_scale, gl.SliceLayout(1, parts.type.layout))
+            row_sum = row_sum * scale_parts[:, None]
+        return row_sum + parts
     else:
-        row_sum_new = row_sum * row_scale + gl.sum(rP, axis=1)
-
-    return rP, row_max_new, row_sum_new, row_scale
-
-
-@gluon.jit
-def score_skip(
-    acc_S: gl.tensor,
-    row_max: gl.tensor,
-    row_sum: gl.tensor,
-    scale_log2: gl.tensor,
-    softmax_threshold_log2: gl.tensor,
-    PRED_SCOPE: gl.constexpr = None,
-) -> tuple[gl.tensor, gl.tensor]:
-    """
-    Determine whether the current score can be skipped.
-
-    :param acc_S: attention scores of shape [TILE_M, TILE_N]
-    :type acc_S: tensor
-    :param row_max: running maximum values per row of shape [TILE_M]
-    :type row_max: tensor
-    :param row_sum: running sum values per row of shape [TILE_M]
-    :type row_sum: tensor
-    :param scale_log2: log2 of the scaling factor to be applied to acc_S
-    :type scale_log2: tensor
-    :param softmax_threshold_log2: threshold in log2-domain for block-level skip
-    :type softmax_threshold_log2: tensor
-    :param PRED_SCOPE: predicate reduction scope
-    :type PRED_SCOPE: str
-
-    :return is_skip: boolean indicating whether this block can be skipped
-    :return row_max_curr: current row maximum values
-    """
-    # Compute current row max
-    row_max_curr = gl.max(acc_S, axis=1)
-
-    # Compute scaled differences to new row max
-    row_max_diff_log2 = (row_max_curr - row_max) * scale_log2
-
-    # Compute approximate final probability with current row max diff and row sum
-    row_max_diff_log2 -= log2(row_sum, FAST_MATH=True)
-
-    # Update skip condition based on threshold
-    is_skip = reduce_pred(row_max_diff_log2 < softmax_threshold_log2, SCOPE=PRED_SCOPE)
-
-    return is_skip, row_max_curr
-
-
-@gluon.jit
-def prob_skip(
-    rPlog2: gl.tensor,
-    softmax_threshold_log2: gl.tensor,
-    PRED_SCOPE: gl.constexpr = None,
-) -> gl.tensor:
-    """
-    Determine whether the current probability can be skipped.
-
-    :param rPlog2: attention probabilities in log2-domain of shape [TILE_M, TILE_N]
-    :type rPlog2: tensor
-    :param softmax_threshold_log2: threshold in log2-domain for block-level skip
-    :type softmax_threshold_log2: tensor
-    :param PRED_SCOPE: predicate reduction scope
-    :type PRED_SCOPE: str
-
-    :return: boolean indicating whether this block can be skipped
-    """
-    # Update skip condition based on threshold
-    return reduce_pred(rPlog2 < softmax_threshold_log2[None, :], SCOPE=PRED_SCOPE)
-
-
-@gluon.jit
-def finalize(
-    row_max: gl.tensor,
-    row_sum: gl.tensor,
-    scale_log2: gl.tensor,
-    final_scale: gl.tensor,
-    IS_LOG2: gl.constexpr,
-    CHECK_NAN: gl.constexpr,
-) -> tuple[gl.tensor, gl.tensor]:
-    """
-    Finalize online softmax by computing output scale and logsumexp.
-
-    :param row_max: final maximum values per row of shape [TILE_M]
-    :type row_max: tensor
-    :param row_sum: final sum values per row of shape [TILE_M]
-    :type row_sum: tensor
-    :param scale_log2: log2 of the scaling factor applied to acc_S
-    :type scale_log2: tensor
-    :param final_scale: scaling factor to be applied to the output
-    :type final_scale: tensor
-    :param IS_LOG2: boolean flag indicating if the returned logsumexp should be in log2-space
-    :type IS_LOG2: bool
-    :param CHECK_NAN: boolean flag indicating if nan values in row_sum should be checked and set to 1 to avoid returning nan
-    :type CHECK_NAN: bool
-
-    :return row_scale: final scaling factors per row of shape [TILE_M]
-    :return rLSE: final logsumexp values per row of shape [TILE_M]
-    """
-    # if row_sum is zero or nan, set it to 1 to avoid division by zero
-    if CHECK_NAN:
-        invalid = (row_sum == 0.0) | (row_sum != row_sum)
-        row_scale = gl.where(invalid, 1.0, final_scale / row_sum)
-        rLSE = gl.where(
-            invalid,
-            float("-inf"),
-            row_max * scale_log2 + log2(row_sum, FAST_MATH=True),
-        )
-    else:
-        row_scale = final_scale / row_sum
-        rLSE = row_max * scale_log2 + log2(row_sum, FAST_MATH=True)
-    if not IS_LOG2:
-        ln2: gl.constexpr = 0.6931471805599453
-        rLSE *= ln2
-    return row_scale, rLSE
+        if row_scale is not None:
+            row_sum = row_sum * row_scale
+        return row_sum + gl.sum(rP, axis=1)
 
 
 @gluon.jit
@@ -403,3 +261,209 @@ def rescale_o(
         row_scale = gl.convert_layout(row_scale, o_row_layout)
     acc_O *= row_scale[:, None]
     return acc_O
+
+
+@gluon.jit
+def finalize_scale(
+    row_sum: gl.tensor,
+    value_scale: gl.tensor,
+) -> gl.tensor:
+    """
+    Compute the output normalization scale, using one for empty or invalid rows.
+
+    :param row_sum: final unnormalized probability sum
+    :type row_sum: tensor
+    :param value_scale: value dequantization scale, or one for unquantized inputs
+    :type value_scale: tensor
+
+    :return: per-row scale for the output accumulator
+    """
+    valid = row_sum > 0.0
+    return gl.where(valid, value_scale, 1.0) / gl.where(valid, row_sum, 1.0)
+
+
+@gluon.jit
+def finalize_lse(
+    row_max: gl.tensor,
+    row_sum: gl.tensor,
+    softmax_scale: gl.tensor,
+    IS_LOG2: gl.constexpr = False,
+    FAST_MATH: gl.constexpr = False,
+) -> gl.tensor:
+    """
+    Compute LSE from the final row statistics.
+
+    :param row_max: running maximum after the last score tile
+    :type row_max: tensor
+    :param row_sum: final unnormalized probability sum
+    :type row_sum: tensor
+    :param softmax_scale: score multiplier in the requested logarithm base
+    :type softmax_scale: tensor
+    :param IS_LOG2: compute base-2 LSE instead of natural-log LSE
+    :type IS_LOG2: bool
+    :param FAST_MATH: use approximate FTZ log2 for base-2 LSE
+    :type FAST_MATH: bool
+
+    :return: per-row LSE, or -inf for empty or invalid rows
+    """
+    valid = row_sum > 0.0
+    safe_sum = gl.where(valid, row_sum, 1.0)
+    log_sum = log2(safe_sum, FAST_MATH=FAST_MATH) if IS_LOG2 else gl.log(safe_sum)
+    return gl.where(valid, row_max * softmax_scale + log_sum, float("-inf"))
+
+
+@gluon.jit
+def compute_plog2(
+    acc_S: gl.tensor,
+    scale_log2: gl.tensor,
+    row_max: gl.tensor = None,
+    rLSE: gl.tensor = None,
+) -> gl.tensor:
+    """
+    Shift forward scores by the running maximum or reconstruct backward log2 probabilities.
+
+    :param acc_S: forward scores [M, N] or backward scores [N, M]
+    :type acc_S: tensor
+    :param scale_log2: base-2 score multiplier
+    :type scale_log2: tensor
+    :param row_max: safe per-query maximum for forward score arithmetic
+    :type row_max: tensor or None
+    :param rLSE: per-query log2 LSE for backward, or None if already folded into the score MMA
+    :type rLSE: tensor or None
+
+    :return: base-2 exponents in the score layout
+    """
+    rPlog2 = acc_S * scale_log2
+    if row_max is not None:
+        rPlog2 -= row_max[:, None] * scale_log2
+    elif rLSE is not None:
+        rPlog2 -= rLSE[None, :]
+    return rPlog2
+
+
+@gluon.jit
+def compute_p(
+    rPlog2: gl.tensor,
+) -> gl.tensor:
+    """
+    Compute FP32 probabilities for a tile or fragment.
+
+    :param rPlog2: shifted forward scores or backward log2 probabilities
+    :type rPlog2: tensor
+
+    :return: FP32 probabilities in the input layout
+    """
+    return exp2(rPlog2)
+
+
+@gluon.jit
+def compute_ds(
+    rP: gl.tensor,
+    acc_dP: gl.tensor,
+    rdPsum: gl.tensor = None,
+) -> gl.tensor:
+    """
+    Compute the softmax gradient before applying the score scale.
+
+    :param rP: FP32 probabilities in the dP layout
+    :type rP: tensor
+    :param acc_dP: probability gradient accumulator of shape [TILE_N, TILE_M]
+    :type acc_dP: tensor
+    :param rdPsum: per-query sum of P * dP, or None if -dPsum is folded into acc_dP
+    :type rdPsum: tensor or None
+
+    :return: FP32 score gradient in the dP layout
+    """
+    if rdPsum is not None:
+        acc_dP -= rdPsum[None, :]
+    return rP * acc_dP
+
+
+@gluon.jit
+def get_softmax_threshold(
+    softmax_threshold: gl.tensor,
+    visible_len: gl.tensor,
+    IS_LOG2: gl.constexpr = True,
+    FAST_MATH: gl.constexpr = True,
+) -> gl.tensor:
+    """
+    Compute the softmax threshold for each query row.
+
+    :param softmax_threshold: dimensionless multiple of uniform attention
+    :type softmax_threshold: tensor
+    :param visible_len: visible key length per query row
+    :type visible_len: tensor
+    :param IS_LOG2: return the threshold in the log2 domain
+    :type IS_LOG2: bool
+    :param FAST_MATH: use approximate FTZ log2
+    :type FAST_MATH: bool
+
+    :return: softmax threshold of shape [TILE_M]
+    """
+    threshold = gl.maximum(gl.minimum(softmax_threshold / visible_len, 1.0), 0.0)
+    if not IS_LOG2:
+        return threshold
+    return log2(threshold, FAST_MATH=FAST_MATH)
+
+
+@gluon.jit
+def score_skip(
+    row_max_curr: gl.tensor,
+    row_max: gl.tensor,
+    row_sum: gl.tensor,
+    scale_log2: gl.tensor,
+    softmax_threshold_log2: gl.tensor,
+    FAST_MATH: gl.constexpr = True,
+) -> gl.tensor:
+    """
+    Determine which rows can skip the current score tile.
+
+    :param row_max_curr: maximum score per row of the current tile
+    :type row_max_curr: tensor
+    :param row_max: running maximum values per row of shape [TILE_M]
+    :type row_max: tensor
+    :param row_sum: running sum values per row of shape [TILE_M]
+    :type row_sum: tensor
+    :param scale_log2: log2 of the scaling factor to be applied to acc_S
+    :type scale_log2: tensor
+    :param softmax_threshold_log2: threshold in log2-domain for block-level skip
+    :type softmax_threshold_log2: tensor
+    :param FAST_MATH: use approximate FTZ log2
+    :type FAST_MATH: bool
+
+    :return: per-row skip predicates
+    """
+    # Compute scaled differences to new row max
+    row_max_diff_log2 = (row_max_curr - row_max) * scale_log2
+
+    # Compute approximate final probability with current row max diff and row sum
+    row_max_diff_log2 -= log2(row_sum, FAST_MATH=FAST_MATH)
+
+    # Padded rows and fully masked tiles abstain. A real row must keep its first finite tile.
+    return (
+        (softmax_threshold_log2 == float("inf"))
+        | (row_max_curr == float("-inf"))
+        | ((row_sum > 0.0) & (row_max_diff_log2 < softmax_threshold_log2))
+    )
+
+
+@gluon.jit
+def prob_skip(
+    rPlog2: gl.tensor,
+    softmax_threshold_log2: gl.tensor,
+    PRED_SCOPE: gl.constexpr = None,
+) -> gl.tensor:
+    """
+    Determine whether the current probability can be skipped.
+
+    :param rPlog2: attention probabilities in log2-domain of shape [TILE_M, TILE_N]
+    :type rPlog2: tensor
+    :param softmax_threshold_log2: threshold in log2-domain for block-level skip
+    :type softmax_threshold_log2: tensor
+    :param PRED_SCOPE: predicate reduction scope
+    :type PRED_SCOPE: str
+
+    :return: boolean indicating whether this block can be skipped
+    """
+    # Update skip condition based on threshold
+    return reduce_pred(rPlog2 < softmax_threshold_log2[None, :], SCOPE=PRED_SCOPE)

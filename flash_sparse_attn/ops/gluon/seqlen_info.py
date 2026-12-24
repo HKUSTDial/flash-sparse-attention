@@ -1,7 +1,6 @@
 # Copyright (c) 2026, Jingze Shi.
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.extra import libdevice
 
 
 @gluon.jit
@@ -126,22 +125,18 @@ def get_seqlen_info_qk(
 
 
 @gluon.jit
-def get_softmax_threshold(
-    softmax_threshold: gl.tensor,
+def get_visible_len(
     m_block: gl.tensor,
     seqlen_q: gl.tensor,
     seqlen_k: gl.tensor,
     row_offsets: gl.tensor,
+    max_visible_len: gl.tensor = None,
     IS_CAUSAL: gl.constexpr = False,
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr = 1,
-    IS_LOG2: gl.constexpr = True,
-    FAST_MATH: gl.constexpr = True,
 ) -> gl.tensor:
     """
-    Compute the softmax threshold for a given block.
+    Compute the visible key length per query row, optionally capped by the softmax state.
 
-    :param softmax_threshold: dimensionless multiple of uniform attention
-    :type softmax_threshold: tensor
     :param m_block: current block index along the M dimension
     :type m_block: tensor
     :param seqlen_q: sequence length of the query
@@ -150,31 +145,25 @@ def get_softmax_threshold(
     :type seqlen_k: tensor
     :param row_offsets: row offsets for the current block
     :type row_offsets: tensor
+    :param max_visible_len: maximum number of keys assigned to the current softmax state
+    :type max_visible_len: tensor, optional
     :param IS_CAUSAL: boolean flag indicating if the attention is causal
     :type IS_CAUSAL: bool
     :param QHEAD_PER_KVHEAD_PACKGQA: ratio of query heads to key/value heads for packed GQA
     :type QHEAD_PER_KVHEAD_PACKGQA: int
-    :param IS_LOG2: boolean flag indicating if the threshold should be returned in log2-domain
-    :type IS_LOG2: bool
-    :param FAST_MATH: use approximate FTZ log2
-    :type FAST_MATH: bool
 
-    :return softmax_threshold: softmax threshold of shape [TILE_M]
+    :return: FP32 lengths of shape [TILE_M], possibly nonpositive for causal prefixes
     """
     if IS_CAUSAL:
         q_idx = m_block * row_offsets.shape[0] + row_offsets
         if QHEAD_PER_KVHEAD_PACKGQA > 1:
             q_idx //= QHEAD_PER_KVHEAD_PACKGQA
-        visible_len = (q_idx + seqlen_k - seqlen_q + 1).to(gl.float32)
+        visible_len = q_idx + seqlen_k - seqlen_q + 1
     else:
-        visible_len = row_offsets * 0.0 + seqlen_k
-    threshold = gl.maximum(gl.minimum(softmax_threshold / visible_len, 1.0), 0.0)
-    if not IS_LOG2:
-        return threshold
-    if FAST_MATH:
-        return libdevice.fast_log2f(threshold)
-    else:
-        return gl.log2(threshold)
+        visible_len = row_offsets * 0 + seqlen_k
+    if max_visible_len is not None:
+        visible_len = gl.minimum(visible_len, max_visible_len)
+    return visible_len.to(gl.float32)
 
 
 @gluon.jit
@@ -363,6 +352,8 @@ def make_seqlen_predicate(
     offs_mn: gl.tensor,
     TILE_MN: gl.constexpr,
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr = 1,
+    is_boundary: gl.tensor = None,
+    mask: gl.tensor = None,
 ) -> gl.tensor:
     """
     Construct predicate for a sequence tile.
@@ -377,8 +368,17 @@ def make_seqlen_predicate(
     :type TILE_MN: int
     :param QHEAD_PER_KVHEAD_PACKGQA: ratio of query heads to key/value heads for packed GQA
     :type QHEAD_PER_KVHEAD_PACKGQA: int
+    :param is_boundary: whether the loaded block may contain a partial sequence tile
+    :type is_boundary: tensor or None
+    :param mask: optional predicate enabling the entire copy
+    :type mask: tensor or None
 
-    :return: predicate indicating which elements are within the actual sequence length
+    :return: predicate indicating which elements are enabled and within the sequence
     :rtype: tensor
     """
-    return (mn_block * TILE_MN + offs_mn) // QHEAD_PER_KVHEAD_PACKGQA < actual_seqlen
+    predicate = (mn_block * TILE_MN + offs_mn) // QHEAD_PER_KVHEAD_PACKGQA < actual_seqlen
+    if is_boundary is not None:
+        predicate = gl.where(is_boundary, predicate, True)
+    if mask is not None:
+        predicate = predicate & mask
+    return predicate

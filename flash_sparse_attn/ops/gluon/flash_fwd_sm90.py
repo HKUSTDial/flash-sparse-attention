@@ -14,12 +14,18 @@ from triton.experimental.gluon.language.nvidia.hopper import (
 )
 
 from flash_sparse_attn.ops.gluon.scheduler import (
-    AttnFwdGridIndex,
+    AttnFwdWork,
     AttnFwdConfig,
     AttnFwdBlockScheduler,
     AttnFwdPointerScheduler,
     AttnMaskScheduler,
-    SoftmaxScheduler,
+    AttnSoftmaxScheduler,
+)
+from flash_sparse_attn.ops.gluon.softmax import (
+    compute_p,
+    accumulate_row_sum,
+    rescale_o,
+    reduce_pred,
 )
 
 from flash_sparse_attn.ops.gluon.assert_inputs import assert_fwd_inputs
@@ -42,6 +48,7 @@ from flash_sparse_attn.ops.gluon.flash_fwd_combine import _flash_attn_fwd_combin
 @gluon.jit
 def _fwd_load_sm90_kernel(
     config: AttnFwdConfig,
+    work: AttnFwdWork,
     desc,
     smem,
     ready,
@@ -52,17 +59,17 @@ def _fwd_load_sm90_kernel(
     if gl.constexpr(len(desc.block_shape) == 5):
         coords = [
             0x40000000,
-            config.offset_k + config.actual_seqlen_k,
-            0x40000000 - config.actual_seqlen_k + n_block * config.TILE_N,
-            config.head_kv_idx,
+            work.offset_k + work.actual_seqlen_k,
+            0x40000000 - work.actual_seqlen_k + n_block * config.TILE_N,
+            work.head_kv_idx,
             0,
         ]
         shape: gl.constexpr = [1, 1, config.TILE_N, 1, config.TILE_K]
     elif config.HAS_CU_SEQLENS_K:
-        coords = [config.offset_k + n_block * config.TILE_N, config.head_kv_idx, 0]
+        coords = [work.offset_k + n_block * config.TILE_N, work.head_kv_idx, 0]
         shape: gl.constexpr = [config.TILE_N, 1, config.TILE_K]
     else:
-        coords = [config.batch_idx, n_block * config.TILE_N, config.head_kv_idx, 0]
+        coords = [work.batch_idx, n_block * config.TILE_N, work.head_kv_idx, 0]
         shape: gl.constexpr = [1, config.TILE_N, 1, config.TILE_K]
 
     stage = iter % 2
@@ -76,6 +83,7 @@ def _fwd_load_sm90_kernel(
 @gluon.jit
 def _fwd_producer_sm90_kernel(
     config: AttnFwdConfig,
+    work: AttnFwdWork,
     block_sched: AttnFwdBlockScheduler,
     desc_Q,
     desc_K,
@@ -96,252 +104,91 @@ def _fwd_producer_sm90_kernel(
     if config.HAS_CU_SEQLENS_Q:
         q_coords = [
             0x40000000,
-            config.offset_q + config.actual_seqlen_q,
+            work.offset_q + work.actual_seqlen_q,
             0x40000000
-            - config.actual_seqlen_q
-            + config.m_block * config.TILE_M // config.QHEAD_PER_KVHEAD_PACKGQA,
-            config.head_idx * config.QHEAD_PER_KVHEAD_PACKGQA,
+            - work.actual_seqlen_q
+            + work.m_block * config.TILE_M // config.QHEAD_PER_KVHEAD_PACKGQA,
+            work.head_idx * config.QHEAD_PER_KVHEAD_PACKGQA,
             0,
         ]
     else:
         q_coords = (
             [
-                config.batch_idx,
-                config.m_block * config.TILE_M // config.QHEAD_PER_KVHEAD_PACKGQA,
-                config.head_idx,
-                config.m_block * config.TILE_M % config.QHEAD_PER_KVHEAD_PACKGQA,
+                work.batch_idx,
+                work.m_block * config.TILE_M // config.QHEAD_PER_KVHEAD_PACKGQA,
+                work.head_idx,
+                work.m_block * config.TILE_M % config.QHEAD_PER_KVHEAD_PACKGQA,
                 0,
             ]
             if config.PACK_GQA
-            else [config.batch_idx, config.m_block * config.TILE_M, config.head_idx, 0]
+            else [work.batch_idx, work.m_block * config.TILE_M, work.head_idx, 0]
         )
     mbarrier.expect(q_ready, desc_Q.block_type.nbytes)
     tma.async_load(desc_Q, q_coords, q_ready, sQ.reshape(desc_Q.block_shape))
 
-    # First iteration
-    n_block_max = block_sched.n_block_max - 1
+    # Prime the K/V pipeline
+    prev_n_block = block_sched.get_n_block(0)
 
     # Load K
     _fwd_load_sm90_kernel(
         config,
+        work,
         desc_K,
         sK,
         k_ready,
         k_release,
-        n_block_max,
+        prev_n_block,
         iter,
     )
 
-    # Advance the K/V pipeline
-    iter += 1
-    prev_n_block = n_block_max
+    for iter in range(1, block_sched.num_n_blocks):
+        n_block = block_sched.get_n_block(iter)
 
-    if config.IS_CAUSAL or config.IS_LOCAL:
-        for n_block in range(
-            n_block_max - 1,
-            block_sched.n_block_max_no_mask - 1,
-            -1,
-        ):
-            # Load next K
-            _fwd_load_sm90_kernel(
-                config,
-                desc_K,
-                sK,
-                k_ready,
-                k_release,
-                n_block,
-                iter,
-            )
+        # Load next K
+        _fwd_load_sm90_kernel(
+            config,
+            work,
+            desc_K,
+            sK,
+            k_ready,
+            k_release,
+            n_block,
+            iter,
+        )
 
-            # Load previous V
-            _fwd_load_sm90_kernel(
-                config,
-                desc_V,
-                sV,
-                v_ready,
-                v_release,
-                prev_n_block,
-                iter - 1,
-            )
+        # Load previous V
+        _fwd_load_sm90_kernel(
+            config,
+            work,
+            desc_V,
+            sV,
+            v_ready,
+            v_release,
+            prev_n_block,
+            iter - 1,
+        )
 
-            # Advance the K/V pipeline
-            iter += 1
-            prev_n_block = n_block
-
-    if not config.IS_LOCAL:
-        for n_block in range(
-            block_sched.n_block_max_no_mask - 1,
-            block_sched.n_block_min - 1,
-            -1,
-        ):
-            # Load next K
-            _fwd_load_sm90_kernel(
-                config,
-                desc_K,
-                sK,
-                k_ready,
-                k_release,
-                n_block,
-                iter,
-            )
-
-            # Load previous V
-            _fwd_load_sm90_kernel(
-                config,
-                desc_V,
-                sV,
-                v_ready,
-                v_release,
-                prev_n_block,
-                iter - 1,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-            prev_n_block = n_block
-
-    if config.IS_LOCAL:
-        for n_block in range(
-            block_sched.n_block_window_max - 1,
-            block_sched.n_block_window_max_no_mask - 1,
-            -1,
-        ):
-            # Load next K
-            _fwd_load_sm90_kernel(
-                config,
-                desc_K,
-                sK,
-                k_ready,
-                k_release,
-                n_block,
-                iter,
-            )
-
-            # Load previous V
-            _fwd_load_sm90_kernel(
-                config,
-                desc_V,
-                sV,
-                v_ready,
-                v_release,
-                prev_n_block,
-                iter - 1,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-            prev_n_block = n_block
-
-        for n_block in range(
-            block_sched.n_block_window_max_no_mask - 1,
-            block_sched.n_block_window_min_no_mask - 1,
-            -1,
-        ):
-            # Load next K
-            _fwd_load_sm90_kernel(
-                config,
-                desc_K,
-                sK,
-                k_ready,
-                k_release,
-                n_block,
-                iter,
-            )
-
-            # Load previous V
-            _fwd_load_sm90_kernel(
-                config,
-                desc_V,
-                sV,
-                v_ready,
-                v_release,
-                prev_n_block,
-                iter - 1,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-            prev_n_block = n_block
-
-        for n_block in range(
-            block_sched.n_block_window_min_no_mask - 1,
-            block_sched.n_block_window_min - 1,
-            -1,
-        ):
-            # Load next K
-            _fwd_load_sm90_kernel(
-                config,
-                desc_K,
-                sK,
-                k_ready,
-                k_release,
-                n_block,
-                iter,
-            )
-
-            # Load previous V
-            _fwd_load_sm90_kernel(
-                config,
-                desc_V,
-                sV,
-                v_ready,
-                v_release,
-                prev_n_block,
-                iter - 1,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-            prev_n_block = n_block
-
-        for n_block in range(
-            block_sched.n_block_sink_max - 1,
-            block_sched.n_block_sink_min - 1,
-            -1,
-        ):
-            # Load next K
-            _fwd_load_sm90_kernel(
-                config,
-                desc_K,
-                sK,
-                k_ready,
-                k_release,
-                n_block,
-                iter,
-            )
-
-            # Load previous V
-            _fwd_load_sm90_kernel(
-                config,
-                desc_V,
-                sV,
-                v_ready,
-                v_release,
-                prev_n_block,
-                iter - 1,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-            prev_n_block = n_block
+        prev_n_block = n_block
 
     # Load last V
     _fwd_load_sm90_kernel(
         config,
+        work,
         desc_V,
         sV,
         v_ready,
         v_release,
         prev_n_block,
-        iter - 1,
+        block_sched.num_n_blocks - 1,
     )
 
 
 @gluon.jit
 def _fwd_inner_sm90_kernel(
     config: AttnFwdConfig,
+    work: AttnFwdWork,
     mask_sched: AttnMaskScheduler,
-    softmax_sched: SoftmaxScheduler,
+    softmax_sched: AttnSoftmaxScheduler,
     sQ,
     sK,
     sV,
@@ -357,11 +204,6 @@ def _fwd_inner_sm90_kernel(
     n_block,
     iter,
     IS_FIRST: gl.constexpr = False,
-    IS_MASK: gl.constexpr = False,
-    MASK_SEQLEN: gl.constexpr = False,
-    MASK_CAUSAL: gl.constexpr = False,
-    MASK_LOCAL: gl.constexpr = False,
-    MASK_SINK: gl.constexpr = False,
 ):
     # MMA operand layouts
     mma_o_lhs_layout: gl.constexpr = gl.DotOperandLayout(
@@ -391,7 +233,6 @@ def _fwd_inner_sm90_kernel(
     )
     if config.IS_SPARSE and not IS_FIRST:
         # Prepare sparse skip condition while QK is in flight
-        softmax_threshold_log2 = config.get_softmax_threshold_log2()
         row_sum = gl.convert_layout(gl.sum(row_sum_partial, 1), config.mma_s_row_layout)
     if IS_FIRST:
         # Wait for S
@@ -412,23 +253,10 @@ def _fwd_inner_sm90_kernel(
                 # Release K
                 mbarrier.arrive(k_release.index(k_stage))
 
-                if IS_MASK:
-                    # Apply mask to S
-                    acc_S = mask_sched.apply_mask(
-                        acc_S,
-                        n_block,
-                        config.mma_s_row_m_offs(),
-                        config.mma_s_col_n_offs(),
-                        MASK_SEQLEN=MASK_SEQLEN,
-                        MASK_CAUSAL=MASK_CAUSAL,
-                        MASK_LOCAL=MASK_LOCAL,
-                        MASK_SINK=MASK_SINK,
-                    )
-
-                # Determine skip condition
-                row_predicates, row_max_curr = softmax_sched.score_skip(
-                    acc_S, row_max, row_sum, softmax_threshold_log2, PRED_SCOPE=None
-                )
+                # Apply mask to S
+                acc_S = mask_sched.apply_mask(config, work, acc_S, n_block)
+                row_max_curr = gl.max(acc_S, axis=1)
+                row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
 
                 # NOTE: Keep the PV wait in its issuing branch to avoid spills.
                 # Wait for O
@@ -442,40 +270,18 @@ def _fwd_inner_sm90_kernel(
                 # Release K
                 mbarrier.arrive(k_release.index(k_stage))
 
-                if IS_MASK:
-                    # Apply mask to S
-                    acc_S = mask_sched.apply_mask(
-                        acc_S,
-                        n_block,
-                        config.mma_s_row_m_offs(),
-                        config.mma_s_col_n_offs(),
-                        MASK_SEQLEN=MASK_SEQLEN,
-                        MASK_CAUSAL=MASK_CAUSAL,
-                        MASK_LOCAL=MASK_LOCAL,
-                        MASK_SINK=MASK_SINK,
-                    )
-
-                # Determine skip condition
-                row_predicates, row_max_curr = softmax_sched.score_skip(
-                    acc_S, row_max, row_sum, softmax_threshold_log2, PRED_SCOPE=None
-                )
+                # Apply mask to S
+                acc_S = mask_sched.apply_mask(config, work, acc_S, n_block)
+                row_max_curr = gl.max(acc_S, axis=1)
+                row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
 
     # Release K
     if not config.IS_SPARSE or IS_FIRST:
         mbarrier.arrive(k_release.index(k_stage))
 
-    if IS_MASK and (not config.IS_SPARSE or IS_FIRST):
         # Apply mask to S
-        acc_S = mask_sched.apply_mask(
-            acc_S,
-            n_block,
-            config.mma_s_row_m_offs(),
-            config.mma_s_col_n_offs(),
-            MASK_SEQLEN=MASK_SEQLEN,
-            MASK_CAUSAL=MASK_CAUSAL,
-            MASK_LOCAL=MASK_LOCAL,
-            MASK_SINK=MASK_SINK,
-        )
+        acc_S = mask_sched.apply_mask(config, work, acc_S, n_block)
+        row_max_curr = gl.max(acc_S, axis=1)
 
     if config.IS_SPARSE and not IS_FIRST:
         # Release V
@@ -483,21 +289,16 @@ def _fwd_inner_sm90_kernel(
 
         # NOTE: Vote after the previous PV lifetime is closed.
         # Determine skip condition
-        is_skip = softmax_sched.reduce_pred(row_predicates, SCOPE="partition")
+        is_skip = reduce_pred(row_predicates, SCOPE="partition")
     else:
         is_skip: gl.constexpr = False
-        row_max_curr: gl.constexpr = None
 
     if not is_skip:
         # Apply online softmax
-        rP_next, row_max, row_sum_partial, row_scale = softmax_sched.online_softmax(
-            acc_S,
-            row_max,
-            row_sum_partial,
-            row_max_curr=row_max_curr,
-            CHECK_INF=IS_MASK,
-            PARTIAL_SUM=True,
-        )
+        row_max, safe_max, row_scale = softmax_sched.update_row_scale(row_max, row_max_curr)
+        rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
+        rP_next = compute_p(rPlog2)
+        row_sum_partial = accumulate_row_sum(row_sum_partial, rP_next, row_scale)
 
         if not config.IS_SPARSE and not IS_FIRST:
             # NOTE: Complete PV before rescaling accumulated O.
@@ -510,7 +311,7 @@ def _fwd_inner_sm90_kernel(
             mbarrier.arrive(v_release.index(v_stage))
 
         # Rescale O accumulator
-        acc_O = softmax_sched.rescale_o(acc_O, row_scale)
+        acc_O = rescale_o(acc_O, row_scale)
 
         # Pack P for the next iteration
         rP_next = pack_mma_operand(rP_next, sV.dtype, mma_o_lhs_layout)
@@ -524,10 +325,10 @@ def _fwd_inner_sm90_kernel(
 @gluon.jit
 def _fwd_consumer_sm90_kernel(
     config: AttnFwdConfig,
+    work: AttnFwdWork,
     block_sched: AttnFwdBlockScheduler,
     ptrs_sched: AttnFwdPointerScheduler,
     mask_sched: AttnMaskScheduler,
-    softmax_sched: SoftmaxScheduler,
     sQ,
     sK,
     sV,
@@ -536,8 +337,6 @@ def _fwd_consumer_sm90_kernel(
     v_ready,
     k_release,
     v_release,
-    EVEN_M: gl.constexpr,
-    EVEN_N: gl.constexpr,
 ):
     # MMA operand layouts
     mma_o_lhs_layout: gl.constexpr = gl.DotOperandLayout(
@@ -556,16 +355,16 @@ def _fwd_consumer_sm90_kernel(
     )
     acc_O = gl.zeros([config.TILE_M, config.TILE_K], gl.float32, config.mma_o_layout)
 
-    # Initialize pipeline iteration
-    iter = gl.to_tensor(0)
+    # Create softmax scheduler
+    softmax_sched = AttnSoftmaxScheduler.create(config, work, block_sched.num_n_blocks)
 
     # Wait for Q
     mbarrier.wait(q_ready, 0)
 
-    # First iteration with seqlen masking
-    n_block_max = block_sched.n_block_max - 1
+    # The first iteration produces P without consuming a previous V.
     row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
         config,
+        work,
         mask_sched,
         softmax_sched,
         sQ,
@@ -580,235 +379,36 @@ def _fwd_consumer_sm90_kernel(
         v_ready,
         k_release,
         v_release,
-        n_block_max,
-        iter,
+        block_sched.get_n_block(0),
+        0,
         IS_FIRST=True,
-        IS_MASK=config.IS_CAUSAL or config.IS_LOCAL or not EVEN_N,
-        MASK_SEQLEN=not EVEN_N,
-        MASK_CAUSAL=config.IS_CAUSAL,
-        MASK_LOCAL=config.IS_LOCAL,
-        MASK_SINK=config.IS_LOCAL,
     )
 
-    # Advance the K/V pipeline
-    iter += 1
-
-    if config.IS_CAUSAL or config.IS_LOCAL:
-        # Process n_blocks with causal masking
-        for n_block in range(
-            n_block_max - 1,
-            block_sched.n_block_max_no_mask - 1,
-            -1,
-        ):
-            row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                rP,
-                row_max,
-                row_sum_partial,
-                acc_O,
-                is_skip,
-                k_ready,
-                v_ready,
-                k_release,
-                v_release,
-                n_block,
-                iter,
-                IS_FIRST=False,
-                IS_MASK=True,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=config.IS_CAUSAL,
-                MASK_LOCAL=config.IS_LOCAL,
-                MASK_SINK=False,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-
-    if not config.IS_LOCAL:
-        # Process n_blocks without masking
-        for n_block in range(
-            block_sched.n_block_max_no_mask - 1,
-            block_sched.n_block_min - 1,
-            -1,
-        ):
-            row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                rP,
-                row_max,
-                row_sum_partial,
-                acc_O,
-                is_skip,
-                k_ready,
-                v_ready,
-                k_release,
-                v_release,
-                n_block,
-                iter,
-                IS_FIRST=False,
-                IS_MASK=False,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=False,
-                MASK_SINK=False,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-
-    if config.IS_LOCAL:
-        # Process n_blocks with local right masking
-        for n_block in range(
-            block_sched.n_block_window_max - 1,
-            block_sched.n_block_window_max_no_mask - 1,
-            -1,
-        ):
-            row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                rP,
-                row_max,
-                row_sum_partial,
-                acc_O,
-                is_skip,
-                k_ready,
-                v_ready,
-                k_release,
-                v_release,
-                n_block,
-                iter,
-                IS_FIRST=False,
-                IS_MASK=True,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=True,
-                MASK_SINK=False,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-
-        # Process n_blocks without masking
-        for n_block in range(
-            block_sched.n_block_window_max_no_mask - 1,
-            block_sched.n_block_window_min_no_mask - 1,
-            -1,
-        ):
-            row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                rP,
-                row_max,
-                row_sum_partial,
-                acc_O,
-                is_skip,
-                k_ready,
-                v_ready,
-                k_release,
-                v_release,
-                n_block,
-                iter,
-                IS_FIRST=False,
-                IS_MASK=False,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=False,
-                MASK_SINK=False,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-
-        # Process n_blocks with local left masking
-        for n_block in range(
-            block_sched.n_block_window_min_no_mask - 1,
-            block_sched.n_block_window_min - 1,
-            -1,
-        ):
-            row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                rP,
-                row_max,
-                row_sum_partial,
-                acc_O,
-                is_skip,
-                k_ready,
-                v_ready,
-                k_release,
-                v_release,
-                n_block,
-                iter,
-                IS_FIRST=False,
-                IS_MASK=True,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=True,
-                MASK_SINK=False,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
-
-        # Process n_blocks with prefix-sink masking
-        for n_block in range(
-            block_sched.n_block_sink_max - 1,
-            block_sched.n_block_sink_min - 1,
-            -1,
-        ):
-            row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                sQ,
-                sK,
-                sV,
-                rP,
-                row_max,
-                row_sum_partial,
-                acc_O,
-                is_skip,
-                k_ready,
-                v_ready,
-                k_release,
-                v_release,
-                n_block,
-                iter,
-                IS_FIRST=False,
-                IS_MASK=True,
-                MASK_SEQLEN=False,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=True,
-                MASK_SINK=True,
-            )
-
-            # Advance the K/V pipeline
-            iter += 1
+    for iter in range(1, block_sched.num_n_blocks):
+        row_max, row_sum_partial, acc_O, rP, is_skip = _fwd_inner_sm90_kernel(
+            config,
+            work,
+            mask_sched,
+            softmax_sched,
+            sQ,
+            sK,
+            sV,
+            rP,
+            row_max,
+            row_sum_partial,
+            acc_O,
+            is_skip,
+            k_ready,
+            v_ready,
+            k_release,
+            v_release,
+            block_sched.get_n_block(iter),
+            iter,
+        )
 
     # Compute last O
-    v_stage = (iter - 1) % 2
-    v_phase = ((iter - 1) // 2) & 1
+    v_stage = (block_sched.num_n_blocks - 1) % 2
+    v_phase = ((block_sched.num_n_blocks - 1) // 2) & 1
     mbarrier.wait(v_ready.index(v_stage), v_phase)
     if not is_skip:
         rP_prev = unpack_mma_operand(rP, sV.dtype, mma_o_lhs_layout)
@@ -818,20 +418,17 @@ def _fwd_consumer_sm90_kernel(
 
     # Finalize softmax
     row_sum = gl.convert_layout(gl.sum(row_sum_partial, 1), config.mma_s_row_layout)
-    row_scale, rLSE = softmax_sched.finalize(
-        row_max,
-        row_sum,
-        IS_LOG2=config.IS_SPLIT_KV,
-    )
+    row_scale = AttnSoftmaxScheduler.finalize_scale(config, row_sum)
+    rLSE = AttnSoftmaxScheduler.finalize_lse(config, row_max, row_sum)
 
     # Store LSE
-    if not EVEN_M:
-        pLSE = ptrs_sched.make_lse_predicate(config)
-    gLSE = ptrs_sched.make_lse_ptrs(config)
-    gl.store(gLSE, rLSE, mask=pLSE if not EVEN_M else None)
+    pLSE = ptrs_sched.make_lse_predicate(config, work)
+    gLSE = ptrs_sched.make_lse_ptrs(config, work)
+    rLSE = gl.convert_layout(rLSE, config.mma_o_row_layout)
+    gl.store(gLSE, rLSE, mask=pLSE)
 
     # Finalize rescale
-    acc_O = softmax_sched.rescale_o(acc_O, row_scale)
+    acc_O = rescale_o(acc_O, row_scale)
 
     # Store O
     if config.IS_SPLIT_KV:
@@ -840,10 +437,9 @@ def _fwd_consumer_sm90_kernel(
         sQ.store(acc_O.to(sQ.dtype))
         gl.barrier()
         rO = sQ.load(config.copy_o_layout)
-    if not EVEN_M:
-        pO = ptrs_sched.make_out_predicate(config)
-    gO = ptrs_sched.make_out_ptrs(config)
-    gl.store(gO, rO, mask=pO if not EVEN_M else None)
+    pO = ptrs_sched.make_out_predicate(config, work)
+    gO = ptrs_sched.make_out_ptrs(config, work)
+    gl.store(gO, rO, mask=pO)
 
 
 @triton.heuristics(
@@ -929,42 +525,22 @@ def _fwd_sm90_kernel(
         instr_shape=[16, min(128, TILE_K), 16],
     )
 
-    # Create grid index
-    grid_idx = AttnFwdGridIndex.create(
-        num_heads=num_heads,
-        NUM_SPLITS=NUM_SPLITS,
-        QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
-        PACK_GQA=PACK_GQA,
-        IS_SPLIT_KV=IS_SPLIT_KV,
-        IS_LPT=not PACK_GQA and not IS_SPLIT_KV,
-    )
-
-    # Load window sizes
-    window_size_sink, window_size_left, window_size_right, window_size_near = (
-        grid_idx.load_window_sizes(mWindowSizes, stride_wh, IS_LOCAL=IS_LOCAL)
-    )
-
     # Create config
     config = AttnFwdConfig.create(
-        batch_idx=grid_idx.batch_idx,
-        head_idx=grid_idx.head_idx,
-        head_kv_idx=grid_idx.head_kv_idx,
-        split_idx=grid_idx.split_idx,
-        m_block=grid_idx.m_block,
         softmax_scale=softmax_scale,
         softmax_threshold=softmax_threshold,
-        window_size_sink=window_size_sink,
-        window_size_left=window_size_left,
-        window_size_right=window_size_right,
-        window_size_near=window_size_near,
+        window_sizes=mWindowSizes,
+        stride_wh=stride_wh,
+        QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
         head_dim=head_dim,
+        num_heads=num_heads,
         cu_seqlens_q=mCuSeqlensQ,
         cu_seqlens_k=mCuSeqlensK,
         seqused_q=mSeqUsedQ,
         seqused_k=mSeqUsedK,
         seqlen_q=seqlen_q,
         seqlen_k=seqlen_k,
-        copy_o_layout=copy_o_layout,
+        copy_o_layout=mma_o_layout if IS_SPLIT_KV else copy_o_layout,
         mma_s_layout=mma_s_layout,
         mma_o_layout=mma_o_layout,
         PACK_GQA=PACK_GQA,
@@ -973,6 +549,8 @@ def _fwd_sm90_kernel(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        EVEN_M=EVEN_M,
+        EVEN_N=EVEN_N,
         IS_CAUSAL=IS_CAUSAL,
         IS_LOCAL=IS_LOCAL,
         IS_SPARSE=IS_SPARSE,
@@ -983,13 +561,15 @@ def _fwd_sm90_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Create work
+    work = config.get_work(IS_LPT=not PACK_GQA and not IS_SPLIT_KV)
+
     # Early exit if the m_block is outside the sequence
-    if config.is_m_empty():
+    if config.is_m_empty(work):
         return
 
     # Create pointer scheduler
     ptrs_sched = AttnFwdPointerScheduler.create(
-        config=config,
         Out=mOut,
         Lse=mLse,
         stride_ob=stride_ob,
@@ -1002,31 +582,26 @@ def _fwd_sm90_kernel(
     )
 
     # Create block scheduler
-    block_sched = AttnFwdBlockScheduler.create(config=config)
-
-    # Create mask scheduler
-    mask_sched = AttnMaskScheduler.create(config)
-
-    # Create softmax scheduler
-    softmax_sched = SoftmaxScheduler.create(config)
+    block_sched = AttnFwdBlockScheduler.create(config, work)
 
     # Early exit if no n_blocks to process
     if block_sched.is_n_empty():
         empty_o = gl.zeros(
             [TILE_M, TILE_K],
             mOut.dtype.element_ty,
-            config.mma_o_layout if IS_SPLIT_KV else config.copy_o_layout,
+            config.copy_o_layout,
         )
-        if not EVEN_M:
-            pO = ptrs_sched.make_out_predicate(config)
-        gO = ptrs_sched.make_out_ptrs(config)
-        gl.store(gO, empty_o, mask=pO if not EVEN_M else None)
-        empty_lse = gl.full([TILE_M], float("-inf"), mLse.dtype.element_ty, config.mma_s_row_layout)
-        if not EVEN_M:
-            pLSE = ptrs_sched.make_lse_predicate(config)
-        gLSE = ptrs_sched.make_lse_ptrs(config)
-        gl.store(gLSE, empty_lse, mask=pLSE if not EVEN_M else None)
+        pO = ptrs_sched.make_out_predicate(config, work)
+        gO = ptrs_sched.make_out_ptrs(config, work)
+        gl.store(gO, empty_o, mask=pO)
+        empty_lse = gl.full([TILE_M], float("-inf"), mLse.dtype.element_ty, config.mma_o_row_layout)
+        pLSE = ptrs_sched.make_lse_predicate(config, work)
+        gLSE = ptrs_sched.make_lse_ptrs(config, work)
+        gl.store(gLSE, empty_lse, mask=pLSE)
         return
+
+    # Create mask scheduler
+    mask_sched = AttnMaskScheduler.create(config, work, block_sched)
 
     # Allocate shared memory
     sQ_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
@@ -1088,10 +663,10 @@ def _fwd_sm90_kernel(
                 _fwd_consumer_sm90_kernel,
                 (
                     config,
+                    work,
                     block_sched,
                     ptrs_sched,
                     mask_sched,
-                    softmax_sched,
                     sQ,
                     sK,
                     sV,
@@ -1100,14 +675,13 @@ def _fwd_sm90_kernel(
                     v_ready,
                     k_release,
                     v_release,
-                    EVEN_M,
-                    EVEN_N,
                 ),
             ),
             (
                 _fwd_producer_sm90_kernel,
                 (
                     config,
+                    work,
                     block_sched,
                     desc_Q,
                     desc_K,

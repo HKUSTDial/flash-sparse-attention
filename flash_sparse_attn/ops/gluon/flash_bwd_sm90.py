@@ -14,11 +14,11 @@ from triton.experimental.gluon.language.nvidia.hopper import (
 )
 
 from flash_sparse_attn.ops.gluon.scheduler import (
-    AttnBwdGridIndex,
+    AttnBwdWork,
     AttnBwdConfig,
     AttnBwdBlockScheduler,
     AttnMaskScheduler,
-    SoftmaxScheduler,
+    AttnSoftmaxScheduler,
 )
 from flash_sparse_attn.ops.gluon.assert_inputs import assert_bwd_inputs
 from flash_sparse_attn.ops.gluon.utils import (
@@ -34,7 +34,7 @@ from flash_sparse_attn.ops.gluon.hopper_helpers import (
     unpack_mma_operand,
     warpgroup_mma_wait,
 )
-from flash_sparse_attn.ops.gluon.softmax import exp2
+from flash_sparse_attn.ops.gluon.softmax import compute_p, compute_ds
 from flash_sparse_attn.ops.gluon.flash_bwd_preprocess import _flash_attn_bwd_preprocess
 from flash_sparse_attn.ops.gluon.flash_bwd_postprocess import _flash_attn_bwd_postprocess
 from flash_sparse_attn.ops.gluon.flash_bwd_combine import _flash_attn_bwd_combine
@@ -43,6 +43,7 @@ from flash_sparse_attn.ops.gluon.flash_bwd_combine import _flash_attn_bwd_combin
 @gluon.jit
 def _bwd_load_sm90_kernel(
     config: AttnBwdConfig,
+    work: AttnBwdWork,
     desc,
     smem,
     ready,
@@ -52,9 +53,9 @@ def _bwd_load_sm90_kernel(
 ):
     if config.HAS_CU_SEQLENS_Q:
         coords = (
-            [config.offset_q + m_block * config.TILE_M, config.head_idx, 0]
+            [work.offset_q + m_block * config.TILE_M, work.head_idx, 0]
             if gl.constexpr(len(desc.block_shape) == 3)
-            else [config.head_idx, config.padded_offset_q + m_block * config.TILE_M]
+            else [work.head_idx, work.padded_offset_q + m_block * config.TILE_M]
         )
         shape: gl.constexpr = (
             [config.TILE_M, 1, config.TILE_K]
@@ -63,9 +64,9 @@ def _bwd_load_sm90_kernel(
         )
     else:
         coords = (
-            [config.batch_idx, m_block * config.TILE_M, config.head_idx, 0]
+            [work.batch_idx, m_block * config.TILE_M, work.head_idx, 0]
             if gl.constexpr(len(desc.block_shape) == 4)
-            else [config.batch_idx, config.head_idx, m_block * config.TILE_M]
+            else [work.batch_idx, work.head_idx, m_block * config.TILE_M]
         )
         shape: gl.constexpr = (
             [1, config.TILE_M, 1, config.TILE_K]
@@ -84,6 +85,7 @@ def _bwd_load_sm90_kernel(
 @gluon.jit
 def _bwd_producer_sm90_kernel(
     config: AttnBwdConfig,
+    work: AttnBwdWork,
     block_sched: AttnBwdBlockScheduler,
     desc_Q,
     desc_K,
@@ -108,33 +110,32 @@ def _bwd_producer_sm90_kernel(
     do_release,
     dpsum_release,
 ):
-    # Initialize pipeline iteration
-    iter = gl.to_tensor(0)
-
     # Load K and V
     if gl.constexpr(len(desc_K.block_shape) == 5):
         k_coords = [
             0x40000000,
-            config.offset_k + config.actual_seqlen_k,
-            0x40000000 - config.actual_seqlen_k + config.n_block * config.TILE_N,
-            config.head_kv_idx,
+            work.offset_k + work.actual_seqlen_k,
+            0x40000000 - work.actual_seqlen_k + work.n_block * config.TILE_N,
+            work.head_kv_idx,
             0,
         ]
     elif config.HAS_CU_SEQLENS_K:
-        k_coords = [config.offset_k + config.n_block * config.TILE_N, config.head_kv_idx, 0]
+        k_coords = [work.offset_k + work.n_block * config.TILE_N, work.head_kv_idx, 0]
     else:
-        k_coords = [config.batch_idx, config.n_block * config.TILE_N, config.head_kv_idx, 0]
+        k_coords = [work.batch_idx, work.n_block * config.TILE_N, work.head_kv_idx, 0]
     mbarrier.expect(k_ready, desc_K.block_type.nbytes)
     tma.async_load(desc_K, k_coords, k_ready, sK.reshape(desc_K.block_shape))
     mbarrier.expect(v_ready, desc_V.block_type.nbytes)
     tma.async_load(desc_V, k_coords, v_ready, sV.reshape(desc_V.block_shape))
 
-    # First iteration
-    m_block_max = block_sched.m_block_max - 1
-    for m_block in range(m_block_max, block_sched.m_block_max):
+    # Process m_block
+    for iter in range(block_sched.num_m_blocks):
+        m_block = block_sched.get_m_block(iter)
+
         # Load LSE
         _bwd_load_sm90_kernel(
             config,
+            work,
             desc_LSE,
             sLSE,
             lse_ready,
@@ -146,6 +147,7 @@ def _bwd_producer_sm90_kernel(
         # Load dPsum
         _bwd_load_sm90_kernel(
             config,
+            work,
             desc_dPsum,
             sdPsum,
             dpsum_ready,
@@ -157,6 +159,7 @@ def _bwd_producer_sm90_kernel(
         # Load Q
         _bwd_load_sm90_kernel(
             config,
+            work,
             desc_Q,
             sQ,
             q_ready,
@@ -168,6 +171,7 @@ def _bwd_producer_sm90_kernel(
         # Load dO
         _bwd_load_sm90_kernel(
             config,
+            work,
             desc_dO,
             sdO,
             do_ready,
@@ -176,318 +180,12 @@ def _bwd_producer_sm90_kernel(
             iter,
         )
 
-        # Advance the Q/dO pipeline
-        iter += 1
-
-    if config.IS_CAUSAL or config.IS_LOCAL:
-        for m_block in range(block_sched.m_block_min, block_sched.m_block_min_no_mask):
-            # Load LSE
-            _bwd_load_sm90_kernel(
-                config,
-                desc_LSE,
-                sLSE,
-                lse_ready,
-                lse_release,
-                m_block,
-                iter,
-            )
-
-            # Load dPsum
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dPsum,
-                sdPsum,
-                dpsum_ready,
-                dpsum_release,
-                m_block,
-                iter,
-            )
-
-            # Load Q
-            _bwd_load_sm90_kernel(
-                config,
-                desc_Q,
-                sQ,
-                q_ready,
-                q_release,
-                m_block,
-                iter,
-            )
-
-            # Load dO
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dO,
-                sdO,
-                do_ready,
-                do_release,
-                m_block,
-                iter,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-    if not config.IS_LOCAL:
-        for m_block in range(block_sched.m_block_min_no_mask, m_block_max):
-            # Load LSE
-            _bwd_load_sm90_kernel(
-                config,
-                desc_LSE,
-                sLSE,
-                lse_ready,
-                lse_release,
-                m_block,
-                iter,
-            )
-
-            # Load dPsum
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dPsum,
-                sdPsum,
-                dpsum_ready,
-                dpsum_release,
-                m_block,
-                iter,
-            )
-
-            # Load Q
-            _bwd_load_sm90_kernel(
-                config,
-                desc_Q,
-                sQ,
-                q_ready,
-                q_release,
-                m_block,
-                iter,
-            )
-
-            # Load dO
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dO,
-                sdO,
-                do_ready,
-                do_release,
-                m_block,
-                iter,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-    if config.IS_LOCAL:
-        for m_block in range(
-            block_sched.m_block_window_min,
-            block_sched.m_block_window_min_no_mask,
-        ):
-            # Load LSE
-            _bwd_load_sm90_kernel(
-                config,
-                desc_LSE,
-                sLSE,
-                lse_ready,
-                lse_release,
-                m_block,
-                iter,
-            )
-
-            # Load dPsum
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dPsum,
-                sdPsum,
-                dpsum_ready,
-                dpsum_release,
-                m_block,
-                iter,
-            )
-
-            # Load Q
-            _bwd_load_sm90_kernel(
-                config,
-                desc_Q,
-                sQ,
-                q_ready,
-                q_release,
-                m_block,
-                iter,
-            )
-
-            # Load dO
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dO,
-                sdO,
-                do_ready,
-                do_release,
-                m_block,
-                iter,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-        for m_block in range(
-            block_sched.m_block_window_min_no_mask,
-            block_sched.m_block_window_max_no_mask,
-        ):
-            # Load LSE
-            _bwd_load_sm90_kernel(
-                config,
-                desc_LSE,
-                sLSE,
-                lse_ready,
-                lse_release,
-                m_block,
-                iter,
-            )
-
-            # Load dPsum
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dPsum,
-                sdPsum,
-                dpsum_ready,
-                dpsum_release,
-                m_block,
-                iter,
-            )
-
-            # Load Q
-            _bwd_load_sm90_kernel(
-                config,
-                desc_Q,
-                sQ,
-                q_ready,
-                q_release,
-                m_block,
-                iter,
-            )
-
-            # Load dO
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dO,
-                sdO,
-                do_ready,
-                do_release,
-                m_block,
-                iter,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-        for m_block in range(
-            block_sched.m_block_window_max_no_mask,
-            block_sched.m_block_window_max,
-        ):
-            # Load LSE
-            _bwd_load_sm90_kernel(
-                config,
-                desc_LSE,
-                sLSE,
-                lse_ready,
-                lse_release,
-                m_block,
-                iter,
-            )
-
-            # Load dPsum
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dPsum,
-                sdPsum,
-                dpsum_ready,
-                dpsum_release,
-                m_block,
-                iter,
-            )
-
-            # Load Q
-            _bwd_load_sm90_kernel(
-                config,
-                desc_Q,
-                sQ,
-                q_ready,
-                q_release,
-                m_block,
-                iter,
-            )
-
-            # Load dO
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dO,
-                sdO,
-                do_ready,
-                do_release,
-                m_block,
-                iter,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-        for m_block in range(
-            block_sched.m_block_sink_min,
-            block_sched.m_block_sink_max,
-        ):
-            # Load LSE
-            _bwd_load_sm90_kernel(
-                config,
-                desc_LSE,
-                sLSE,
-                lse_ready,
-                lse_release,
-                m_block,
-                iter,
-            )
-
-            # Load dPsum
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dPsum,
-                sdPsum,
-                dpsum_ready,
-                dpsum_release,
-                m_block,
-                iter,
-            )
-
-            # Load Q
-            _bwd_load_sm90_kernel(
-                config,
-                desc_Q,
-                sQ,
-                q_ready,
-                q_release,
-                m_block,
-                iter,
-            )
-
-            # Load dO
-            _bwd_load_sm90_kernel(
-                config,
-                desc_dO,
-                sdO,
-                do_ready,
-                do_release,
-                m_block,
-                iter,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
 
 @gluon.jit
 def _bwd_inner_sm90_kernel(
     config: AttnBwdConfig,
+    work: AttnBwdWork,
     mask_sched: AttnMaskScheduler,
-    softmax_sched: SoftmaxScheduler,
     desc_dQ,
     sQ,
     sK,
@@ -509,10 +207,6 @@ def _bwd_inner_sm90_kernel(
     dpsum_release,
     m_block,
     iter,
-    MASK_SEQLEN: gl.constexpr = False,
-    MASK_CAUSAL: gl.constexpr = False,
-    MASK_LOCAL: gl.constexpr = False,
-    MASK_SINK: gl.constexpr = False,
 ):
     mma_dk_lhs_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0,
@@ -562,16 +256,7 @@ def _bwd_inner_sm90_kernel(
         acc_S = warpgroup_mma_wait(0, (S_pending,))
 
     # Apply mask to S
-    acc_S = mask_sched.apply_mask(
-        acc_S,
-        m_block,
-        config.mma_s_col_m_offs(),
-        config.mma_s_row_n_offs(),
-        MASK_SEQLEN=MASK_SEQLEN,
-        MASK_CAUSAL=MASK_CAUSAL,
-        MASK_LOCAL=MASK_LOCAL,
-        MASK_SINK=MASK_SINK,
-    )
+    acc_S = mask_sched.apply_mask(config, work, acc_S, m_block)
 
     # Wait for LSE
     mbarrier.wait(lse_ready.index(stage), phase)
@@ -584,15 +269,14 @@ def _bwd_inner_sm90_kernel(
     mbarrier.arrive(lse_release.index(stage))
 
     # Compute Plog2
-    rPlog2 = acc_S * config.softmax_scale_log2 - rLSE[None, :]
+    softmax_sched = AttnSoftmaxScheduler.create(config, work, m_block=m_block, SWAP_AB=True)
+    rPlog2 = softmax_sched.compute_plog2(acc_S, rLSE=rLSE)
 
     if not config.IS_SPARSE:
         is_skip: gl.constexpr = False
     else:
         # Determine skip condition
-        is_skip = softmax_sched.prob_skip(
-            rPlog2, config.get_softmax_threshold_log2(m_block), PRED_SCOPE="partition"
-        )
+        is_skip = softmax_sched.prob_skip(rPlog2, PRED_SCOPE="partition")
 
         # Wait for dO
         mbarrier.wait(do_ready.index(stage), phase)
@@ -609,7 +293,7 @@ def _bwd_inner_sm90_kernel(
             )
 
         # Compute P
-        rP = exp2(rPlog2)
+        rP = compute_p(rPlog2)
 
         # Pack P for dV
         rP_packed = pack_mma_operand(rP, sQ.dtype, mma_dv_lhs_layout)
@@ -628,7 +312,7 @@ def _bwd_inner_sm90_kernel(
         mbarrier.arrive(dpsum_release.index(stage))
 
         # Compute dS
-        rdS = gl.convert_layout(rP, config.mma_dp_layout) * (acc_dP - rdPsum[None, :])
+        rdS = compute_ds(gl.convert_layout(rP, config.mma_dp_layout), acc_dP, rdPsum)
 
         # Pack dS
         rdS_packed = pack_mma_operand(rdS, sQ.dtype, mma_dk_lhs_layout)
@@ -685,9 +369,9 @@ def _bwd_inner_sm90_kernel(
 
         # Store dQ
         if config.HAS_CU_SEQLENS_Q:
-            dq_coords = [config.head_idx, config.padded_offset_q + m_block * config.TILE_M, 0]
+            dq_coords = [work.head_idx, work.padded_offset_q + m_block * config.TILE_M, 0]
         else:
-            dq_coords = [config.batch_idx, config.head_idx, m_block * config.TILE_M, 0]
+            dq_coords = [work.batch_idx, work.head_idx, m_block * config.TILE_M, 0]
         # NOTE: Wait for the previous dQ store
         if iter >= 2:
             tma.store_wait(1)
@@ -720,9 +404,9 @@ def _bwd_inner_sm90_kernel(
 @gluon.jit
 def _bwd_consumer_sm90_kernel(
     config: AttnBwdConfig,
+    work: AttnBwdWork,
     block_sched: AttnBwdBlockScheduler,
     mask_sched: AttnMaskScheduler,
-    softmax_sched: SoftmaxScheduler,
     desc_dQ,
     desc_dK,
     desc_dV,
@@ -746,15 +430,10 @@ def _bwd_consumer_sm90_kernel(
     lse_release,
     do_release,
     dpsum_release,
-    EVEN_M: gl.constexpr,
-    EVEN_N: gl.constexpr,
 ):
     # Initialize accumulators
     acc_dK = gl.zeros([config.TILE_N, config.TILE_K], gl.float32, config.mma_dk_layout)
     acc_dV = gl.zeros([config.TILE_N, config.TILE_K], gl.float32, config.mma_dv_layout)
-
-    # Initialize pipeline iteration
-    iter = gl.to_tensor(0)
 
     # Wait for K
     mbarrier.wait(k_ready, 0)
@@ -762,17 +441,13 @@ def _bwd_consumer_sm90_kernel(
     # Wait for V
     mbarrier.wait(v_ready, 0)
 
-    # First iteration with seqlen masking
-    # NOTE: Keep this single-iteration range
-    # a direct call extended WGMMA descriptor lifetimes and caused 128B spills on D128
-    # near-use descriptor views recovered performance, but split cases still spilled
-    # revisit after compiler updates
-    m_block_max = block_sched.m_block_max - 1
-    for m_block in range(m_block_max, block_sched.m_block_max):
+    # Process m_block
+    for iter in range(block_sched.num_m_blocks):
+        m_block = block_sched.get_m_block(iter)
         acc_dK, acc_dV = _bwd_inner_sm90_kernel(
             config,
+            work,
             mask_sched,
-            softmax_sched,
             desc_dQ,
             sQ,
             sK,
@@ -794,277 +469,39 @@ def _bwd_consumer_sm90_kernel(
             dpsum_release,
             m_block,
             iter,
-            MASK_SEQLEN=not EVEN_M or not EVEN_N,
-            MASK_CAUSAL=config.IS_CAUSAL,
-            MASK_LOCAL=config.IS_LOCAL,
-            MASK_SINK=config.IS_LOCAL,
         )
-
-        # Advance the Q/dO pipeline
-        iter += 1
-
-    if config.IS_CAUSAL or config.IS_LOCAL:
-        # Process m_blocks with causal masking
-        for m_block in range(block_sched.m_block_min, block_sched.m_block_min_no_mask):
-            acc_dK, acc_dV = _bwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                desc_dQ,
-                sQ,
-                sK,
-                sV,
-                sLSE,
-                sdO,
-                sdPsum,
-                sdS,
-                sdQ,
-                acc_dK,
-                acc_dV,
-                q_ready,
-                lse_ready,
-                do_ready,
-                dpsum_ready,
-                q_release,
-                lse_release,
-                do_release,
-                dpsum_release,
-                m_block,
-                iter,
-                MASK_SEQLEN=not EVEN_N,
-                MASK_CAUSAL=config.IS_CAUSAL,
-                MASK_LOCAL=config.IS_LOCAL,
-                MASK_SINK=False,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-    if not config.IS_LOCAL:
-        # Process m_blocks without masking
-        for m_block in range(block_sched.m_block_min_no_mask, m_block_max):
-            acc_dK, acc_dV = _bwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                desc_dQ,
-                sQ,
-                sK,
-                sV,
-                sLSE,
-                sdO,
-                sdPsum,
-                sdS,
-                sdQ,
-                acc_dK,
-                acc_dV,
-                q_ready,
-                lse_ready,
-                do_ready,
-                dpsum_ready,
-                q_release,
-                lse_release,
-                do_release,
-                dpsum_release,
-                m_block,
-                iter,
-                MASK_SEQLEN=not EVEN_N,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=False,
-                MASK_SINK=False,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-    if config.IS_LOCAL:
-        # Process m_blocks with local right masking
-        for m_block in range(
-            block_sched.m_block_window_min,
-            block_sched.m_block_window_min_no_mask,
-        ):
-            acc_dK, acc_dV = _bwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                desc_dQ,
-                sQ,
-                sK,
-                sV,
-                sLSE,
-                sdO,
-                sdPsum,
-                sdS,
-                sdQ,
-                acc_dK,
-                acc_dV,
-                q_ready,
-                lse_ready,
-                do_ready,
-                dpsum_ready,
-                q_release,
-                lse_release,
-                do_release,
-                dpsum_release,
-                m_block,
-                iter,
-                MASK_SEQLEN=not EVEN_N,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=True,
-                MASK_SINK=False,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-        # Process m_blocks without masking
-        for m_block in range(
-            block_sched.m_block_window_min_no_mask,
-            block_sched.m_block_window_max_no_mask,
-        ):
-            acc_dK, acc_dV = _bwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                desc_dQ,
-                sQ,
-                sK,
-                sV,
-                sLSE,
-                sdO,
-                sdPsum,
-                sdS,
-                sdQ,
-                acc_dK,
-                acc_dV,
-                q_ready,
-                lse_ready,
-                do_ready,
-                dpsum_ready,
-                q_release,
-                lse_release,
-                do_release,
-                dpsum_release,
-                m_block,
-                iter,
-                MASK_SEQLEN=not EVEN_N,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=False,
-                MASK_SINK=False,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-        # Process m_blocks with local left masking
-        for m_block in range(
-            block_sched.m_block_window_max_no_mask,
-            block_sched.m_block_window_max,
-        ):
-            acc_dK, acc_dV = _bwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                desc_dQ,
-                sQ,
-                sK,
-                sV,
-                sLSE,
-                sdO,
-                sdPsum,
-                sdS,
-                sdQ,
-                acc_dK,
-                acc_dV,
-                q_ready,
-                lse_ready,
-                do_ready,
-                dpsum_ready,
-                q_release,
-                lse_release,
-                do_release,
-                dpsum_release,
-                m_block,
-                iter,
-                MASK_SEQLEN=not EVEN_N,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=True,
-                MASK_SINK=False,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
-
-        # Process m_blocks with pefix-sink masking
-        for m_block in range(
-            block_sched.m_block_sink_min,
-            block_sched.m_block_sink_max,
-        ):
-            acc_dK, acc_dV = _bwd_inner_sm90_kernel(
-                config,
-                mask_sched,
-                softmax_sched,
-                desc_dQ,
-                sQ,
-                sK,
-                sV,
-                sLSE,
-                sdO,
-                sdPsum,
-                sdS,
-                sdQ,
-                acc_dK,
-                acc_dV,
-                q_ready,
-                lse_ready,
-                do_ready,
-                dpsum_ready,
-                q_release,
-                lse_release,
-                do_release,
-                dpsum_release,
-                m_block,
-                iter,
-                MASK_SEQLEN=not EVEN_N,
-                MASK_CAUSAL=False,
-                MASK_LOCAL=True,
-                MASK_SINK=True,
-            )
-
-            # Advance the Q/dO pipeline
-            iter += 1
 
     # Store dK and dV
     if config.IS_SPLIT_QO:
         if config.HAS_CU_SEQLENS_K:
             dk_coords = [
-                config.split_idx,
-                config.head_kv_idx,
-                config.padded_offset_k + config.n_block * config.TILE_N,
+                work.split_idx,
+                work.head_kv_idx,
+                work.padded_offset_k + work.n_block * config.TILE_N,
                 0,
             ]
         else:
             dk_coords = [
-                config.split_idx,
-                config.batch_idx,
-                config.head_kv_idx,
-                config.n_block * config.TILE_N,
+                work.split_idx,
+                work.batch_idx,
+                work.head_kv_idx,
+                work.n_block * config.TILE_N,
                 0,
             ]
     else:
         if config.HAS_CU_SEQLENS_K:
             dk_coords = [
                 0x40000000,
-                config.offset_k + config.actual_seqlen_k,
-                0x40000000 - config.actual_seqlen_k + config.n_block * config.TILE_N,
-                config.head_kv_idx,
+                work.offset_k + work.actual_seqlen_k,
+                0x40000000 - work.actual_seqlen_k + work.n_block * config.TILE_N,
+                work.head_kv_idx,
                 0,
             ]
         else:
             dk_coords = [
-                config.batch_idx,
-                config.n_block * config.TILE_N,
-                config.head_kv_idx,
+                work.batch_idx,
+                work.n_block * config.TILE_N,
+                work.head_kv_idx,
                 0,
             ]
     tma.store_wait(0, read_only=False)
@@ -1169,34 +606,14 @@ def _bwd_sm90_kernel(
         instr_shape=[16, min(TILE_M, TILE_K // 2), 16],
     )
 
-    # Create grid index
-    grid_idx = AttnBwdGridIndex.create(
-        num_heads=num_heads,
-        NUM_SPLITS=NUM_SPLITS,
-        QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
-        IS_SPLIT_QO=IS_SPLIT_QO,
-        IS_LPT=True,
-    )
-
-    # Load window sizes
-    window_size_sink, window_size_left, window_size_right, window_size_near = (
-        grid_idx.load_window_sizes(mWindowSizes, stride_wh, IS_LOCAL=IS_LOCAL)
-    )
-
     # Create config
     config = AttnBwdConfig.create(
-        batch_idx=grid_idx.batch_idx,
-        head_idx=grid_idx.head_idx,
-        head_kv_idx=grid_idx.head_kv_idx,
-        split_idx=grid_idx.split_idx,
-        n_block=grid_idx.n_block,
         softmax_scale=softmax_scale,
         softmax_threshold=softmax_threshold,
-        window_size_sink=window_size_sink,
-        window_size_left=window_size_left,
-        window_size_right=window_size_right,
-        window_size_near=window_size_near,
+        window_sizes=mWindowSizes,
+        stride_wh=stride_wh,
         head_dim=head_dim,
+        num_heads=num_heads,
         cu_seqlens_q=mCuSeqlensQ,
         cu_seqlens_k=mCuSeqlensK,
         seqused_q=mSeqUsedQ,
@@ -1213,6 +630,8 @@ def _bwd_sm90_kernel(
         TILE_M=TILE_M,
         TILE_N=TILE_N,
         TILE_K=TILE_K,
+        EVEN_M=EVEN_M,
+        EVEN_N=EVEN_N,
         IS_CAUSAL=IS_CAUSAL,
         IS_LOCAL=IS_LOCAL,
         IS_SPARSE=IS_SPARSE,
@@ -1223,22 +642,22 @@ def _bwd_sm90_kernel(
         HAS_SEQUSED_K=HAS_SEQUSED_K,
     )
 
+    # Create work
+    work = config.get_work(IS_LPT=True)
+
     # Early exit if the n_block is outside the sequence
-    if config.is_n_empty():
+    if config.is_n_empty(work):
         return
 
     # Create block scheduler
-    block_sched = AttnBwdBlockScheduler.create(config)
-
-    # Create mask scheduler
-    mask_sched = AttnMaskScheduler.create(config, SWAP_AB=True)
-
-    # Create softmax scheduler
-    softmax_sched = SoftmaxScheduler.create(config)
+    block_sched = AttnBwdBlockScheduler.create(config, work)
 
     # Early exit if no m_blocks to process
     if block_sched.is_m_empty():
         return
+
+    # Create mask scheduler
+    mask_sched = AttnMaskScheduler.create(config, work, block_sched, SWAP_AB=True)
 
     # Allocate shared memory
     sQ_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
@@ -1389,9 +808,9 @@ def _bwd_sm90_kernel(
                 _bwd_consumer_sm90_kernel,
                 (
                     config,
+                    work,
                     block_sched,
                     mask_sched,
-                    softmax_sched,
                     desc_dQ,
                     desc_dK,
                     desc_dV,
@@ -1415,14 +834,13 @@ def _bwd_sm90_kernel(
                     lse_release,
                     do_release,
                     dpsum_release,
-                    EVEN_M,
-                    EVEN_N,
                 ),
             ),
             (
                 _bwd_producer_sm90_kernel,
                 (
                     config,
+                    work,
                     block_sched,
                     desc_Q,
                     desc_K,
