@@ -4,11 +4,10 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from flash_sparse_attn.ops.gluon.scheduler import (
-    AttnBwdWork,
     AttnBwdConfig,
+    AttnBwdWork,
     AttnBwdBlockScheduler,
     AttnBwdPointerScheduler,
     AttnMaskScheduler,
@@ -23,7 +22,11 @@ from flash_sparse_attn.ops.gluon.utils import (
 )
 from flash_sparse_attn.ops.gluon.launch_grid import get_bwd_grid
 from flash_sparse_attn.ops.gluon.kernel_repr import bwd_repr
-from flash_sparse_attn.ops.gluon.ampere_helpers import gemm
+from flash_sparse_attn.ops.gluon.pipeline import PipelineCpAsyncSM80, PipelineAsyncMmaSM80
+from flash_sparse_attn.ops.gluon.ampere_helpers import (
+    async_load,
+    gemm,
+)
 from flash_sparse_attn.ops.gluon.softmax import compute_p, compute_ds
 from flash_sparse_attn.ops.gluon.flash_bwd_preprocess import (
     _flash_attn_bwd_preprocess,
@@ -34,230 +37,369 @@ from flash_sparse_attn.ops.gluon.flash_bwd_postprocess import (
 from flash_sparse_attn.ops.gluon.flash_bwd_combine import _flash_attn_bwd_combine
 
 
-@gluon.jit
-def _bwd_inner_sm80_kernel(
-    config: AttnBwdConfig,
-    work: AttnBwdWork,
-    ptrs_sched: AttnBwdPointerScheduler,
-    mask_sched: AttnMaskScheduler,
-    sQ,
-    sK,
-    sV,
-    sLSE,
-    sdO,
-    sdPsum,
-    sP,
-    sdS,
-    acc_dK,
-    acc_dV,
-    m_block,
-    next_m_block,
-    q_stage,
-    has_next,
-    is_next_last,
-):
-    # MMA operand layouts
-    mma_s_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_s_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_s_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_s_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dp_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_dp_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dp_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_dp_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dq_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_dq_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dq_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_dq_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dk_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_dk_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dk_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_dk_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dv_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_dv_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_dv_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_dv_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
+@gluon.aggregate
+class FlashAttentionBackwardSm80:
+    config: AttnBwdConfig
+    work: AttnBwdWork
+    block_sched: AttnBwdBlockScheduler
+    ptrs_sched: AttnBwdPointerScheduler
+    mask_sched: AttnMaskScheduler
+    kv_pipeline: PipelineCpAsyncSM80
+    q_pipeline: PipelineCpAsyncSM80
+    do_pipeline: PipelineCpAsyncSM80
+    pds_pipeline: PipelineAsyncMmaSM80
 
-    # TODO: Support a CTA-uniform issue predicate for both copy and commit_group to reduce empty copy in last iteration.
-
-    # Wait for K, V, Q and LSE
-    async_copy.wait_group(1)
-    gl.barrier()
-
-    # Compute S
-    acc_S = gl.zeros([config.TILE_N, config.TILE_M], gl.float32, config.mma_s_layout)
-    acc_S = gemm(
-        acc=acc_S,
-        sA=sK,
-        sB=sQ.index(q_stage).permute((1, 0)),
-        lhs_layout=mma_s_lhs_layout,
-        rhs_layout=mma_s_rhs_layout,
-    )
-
-    # Apply mask to S
-    acc_S = mask_sched.apply_mask(config, work, acc_S, m_block)
-
-    # Compute Plog2
-    softmax_sched = AttnSoftmaxScheduler.create(config, work, m_block=m_block, SWAP_AB=True)
-    rLSE = sLSE.index(q_stage).load(config.mma_s_col_layout)
-    rPlog2 = softmax_sched.compute_plog2(acc_S, rLSE=rLSE)
-
-    # Load next Q
-    pQ_next = ptrs_sched.make_q_predicate(
-        config, work, next_m_block, is_last=is_next_last, mask=has_next
-    )
-    gQ_next = ptrs_sched.make_q_ptrs(config, work, next_m_block)
-    async_copy.async_load(
-        sQ.index(1 - q_stage),
-        gQ_next,
-        mask=pQ_next,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Load next LSE
-    pLSE_next = ptrs_sched.make_lse_predicate(
-        config, work, next_m_block, is_last=is_next_last, mask=has_next
-    )
-    gLSE_next = ptrs_sched.make_lse_ptrs(config, work, next_m_block)
-    async_copy.async_load(
-        sLSE.index(1 - q_stage),
-        gLSE_next,
-        mask=pLSE_next,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Commit next Q and LSE group
-    async_copy.commit_group()
-
-    if not config.IS_SPARSE:
-        is_skip: gl.constexpr = False
-    else:
-        # Determine skip condition
-        is_skip = softmax_sched.prob_skip(rPlog2, PRED_SCOPE="cta")
-
-    # Wait for dO and dPsum
-    async_copy.wait_group(1)
-    gl.barrier()
-
-    if not is_skip:
-        # Compute P
-        rP = compute_p(rPlog2)
-
-        # Compute dP
-        acc_dP = gl.zeros([config.TILE_N, config.TILE_M], gl.float32, config.mma_dp_layout)
-        acc_dP = gemm(
-            acc=acc_dP,
-            sA=sV,
-            sB=sdO.permute((1, 0)),
-            lhs_layout=mma_dp_lhs_layout,
-            rhs_layout=mma_dp_rhs_layout,
+    @gluon.jit
+    def prologue(self):
+        # Load K
+        sK, sV = self.kv_pipeline.producer_acquire()
+        pK = self.ptrs_sched.make_k_predicate(self.config, self.work)
+        gK = self.ptrs_sched.make_k_ptrs(self.config, self.work)
+        async_load(
+            sK,
+            gK,
+            mask=pK,
+            EVICTION_POLICY="evict_last",
         )
 
-        # Compute dS
-        rdS = compute_ds(
-            gl.convert_layout(rP, config.mma_dp_layout),
-            acc_dP,
-            sdPsum.index(0).load(config.mma_dp_col_layout),
-        )
-        sP.store(rP.to(sQ.dtype))
-        sdS.store(rdS.to(sQ.dtype))
-        gl.barrier()
-
-        # Compute dV
-        acc_dV = gemm(
-            acc=acc_dV,
-            sA=sP,
-            sB=sdO,
-            lhs_layout=mma_dv_lhs_layout,
-            rhs_layout=mma_dv_rhs_layout,
+        # Load V
+        pV = self.ptrs_sched.make_v_predicate(self.config, self.work)
+        gV = self.ptrs_sched.make_v_ptrs(self.config, self.work)
+        async_load(
+            sV,
+            gV,
+            mask=pV,
+            EVICTION_POLICY="evict_last",
         )
 
-        # Compute dK
-        acc_dK = gemm(
-            acc=acc_dK,
-            sA=sdS,
-            sB=sQ.index(q_stage),
-            lhs_layout=mma_dk_lhs_layout,
-            rhs_layout=mma_dk_rhs_layout,
+        # Commit K and V group
+        self.kv_pipeline.producer_commit()
+
+        # Prime the Q/dO pipeline. The first block may be partial in a single-block split.
+        m_block = self.block_sched.get_m_block(0)
+        is_last = self.block_sched.num_m_blocks == 1
+
+        # Load Q
+        sQ, sLSE = self.q_pipeline.producer_acquire()
+        pQ = self.ptrs_sched.make_q_predicate(self.config, self.work, m_block, is_last=is_last)
+        gQ = self.ptrs_sched.make_q_ptrs(self.config, self.work, m_block)
+        async_load(
+            sQ,
+            gQ,
+            mask=pQ,
         )
 
-        # Compute dQ
-        acc_dQ = gl.zeros([config.TILE_K, config.TILE_M], gl.float32, config.mma_dq_layout)
-        acc_dQ = gemm(
-            acc=acc_dQ,
-            sA=sK.permute((1, 0)),
-            sB=sdS,
-            lhs_layout=mma_dq_lhs_layout,
-            rhs_layout=mma_dq_rhs_layout,
+        # Load LSE
+        pLSE = self.ptrs_sched.make_lse_predicate(self.config, self.work, m_block, is_last=is_last)
+        gLSE = self.ptrs_sched.make_lse_ptrs(self.config, self.work, m_block)
+        async_load(
+            sLSE,
+            gLSE,
+            mask=pLSE,
         )
 
-        # Store dQ
-        # TODO: fused make_ptrs and per-address_atomic_add to avoid spilling
-        gdQaccum = ptrs_sched.make_dq_accum_ptrs(config, work, m_block)
-        gl.atomic_add(gdQaccum, acc_dQ, sem="relaxed")
+        # Commit Q and LSE group
+        self.q_pipeline.producer_commit()
 
-    # Load next dO
-    pdO_next = ptrs_sched.make_do_predicate(
-        config, work, next_m_block, is_last=is_next_last, mask=has_next
-    )
-    gdO_next = ptrs_sched.make_do_ptrs(config, work, next_m_block)
-    async_copy.async_load(
-        sdO,
-        gdO_next,
-        mask=pdO_next,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
+        # Load dO
+        sdO, sdPsum = self.do_pipeline.producer_acquire()
+        pdO = self.ptrs_sched.make_do_predicate(self.config, self.work, m_block, is_last=is_last)
+        gdO = self.ptrs_sched.make_do_ptrs(self.config, self.work, m_block)
+        async_load(
+            sdO,
+            gdO,
+            mask=pdO,
+        )
 
-    # Load next dPsum
-    pdPsum_next = ptrs_sched.make_dpsum_predicate(
-        config, work, next_m_block, is_last=is_next_last, mask=has_next
-    )
-    gdPsum_next = ptrs_sched.make_dpsum_ptrs(config, work, next_m_block)
-    async_copy.async_load(
-        sdPsum.index(0),
-        gdPsum_next,
-        mask=pdPsum_next,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
+        # Load dPsum
+        pdPsum = self.ptrs_sched.make_dpsum_predicate(
+            self.config, self.work, m_block, is_last=is_last
+        )
+        gdPsum = self.ptrs_sched.make_dpsum_ptrs(self.config, self.work, m_block)
+        async_load(
+            sdPsum,
+            gdPsum,
+            mask=pdPsum,
+        )
 
-    # Commit next dO and dPsum group
-    async_copy.commit_group()
+        # Commit dO and dPsum group
+        self.do_pipeline.producer_commit()
 
-    return acc_dK, acc_dV
+    @gluon.jit
+    def mainloop(self):
+        # Initialize accumulators
+        acc_dK = gl.zeros(
+            [self.config.TILE_N, self.config.TILE_K], gl.float32, self.config.mma_dk_layout
+        )
+        acc_dV = gl.zeros(
+            [self.config.TILE_N, self.config.TILE_K], gl.float32, self.config.mma_dv_layout
+        )
+
+        # Process m_block
+        for iter in range(self.block_sched.num_m_blocks):
+            m_block = self.block_sched.get_m_block(iter)
+            next_m_block = self.block_sched.get_m_block(iter + 1)
+            has_next = iter + 1 < self.block_sched.num_m_blocks
+            is_next_last = iter + 2 == self.block_sched.num_m_blocks
+
+            # Waiting for Q and LSE also covers the resident K/V group.
+            sQ, sLSE = self.q_pipeline.consumer_wait(iter, NUM_PENDING=1)
+            sK, sV = self.kv_pipeline.get_tile()
+
+            # MMA operand layouts
+            mma_s_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_s_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_s_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_s_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dp_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_dp_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dp_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_dp_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dq_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_dq_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dq_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_dq_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dk_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_dk_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dk_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_dk_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dv_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_dv_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_dv_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_dv_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+
+            # TODO: Use a CTA-uniform predicate for copy and commit_group to skip the tail copy.
+
+            # Compute S
+            acc_S = gl.zeros(
+                [self.config.TILE_N, self.config.TILE_M], gl.float32, self.config.mma_s_layout
+            )
+            acc_S = gemm(
+                acc=acc_S,
+                sA=sK,
+                sB=sQ.permute((1, 0)),
+                lhs_layout=mma_s_lhs_layout,
+                rhs_layout=mma_s_rhs_layout,
+            )
+
+            # Apply mask to S
+            acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, m_block)
+
+            # Create softmax scheduler
+            softmax_sched = AttnSoftmaxScheduler.create(
+                self.config, self.work, m_block=m_block, SWAP_AB=True
+            )
+
+            # Compute Plog2
+            rLSE = sLSE.load(self.config.mma_s_col_layout)
+            rPlog2 = softmax_sched.compute_plog2(acc_S, rLSE=rLSE)
+
+            # Load next Q
+            sQ_next, sLSE_next = self.q_pipeline.producer_acquire(iter + 1)
+            pQ_next = self.ptrs_sched.make_q_predicate(
+                self.config, self.work, next_m_block, is_last=is_next_last, mask=has_next
+            )
+            gQ_next = self.ptrs_sched.make_q_ptrs(self.config, self.work, next_m_block)
+            async_load(
+                sQ_next,
+                gQ_next,
+                mask=pQ_next,
+            )
+
+            # Load next LSE
+            pLSE_next = self.ptrs_sched.make_lse_predicate(
+                self.config, self.work, next_m_block, is_last=is_next_last, mask=has_next
+            )
+            gLSE_next = self.ptrs_sched.make_lse_ptrs(self.config, self.work, next_m_block)
+            async_load(
+                sLSE_next,
+                gLSE_next,
+                mask=pLSE_next,
+            )
+
+            # Commit next Q and LSE group
+            self.q_pipeline.producer_commit()
+
+            if not self.config.IS_SPARSE:
+                is_skip: gl.constexpr = False
+            else:
+                # Determine skip condition
+                is_skip = softmax_sched.prob_skip(rPlog2, PRED_SCOPE="cta")
+
+            # Wait for dO and dPsum
+            sdO, sdPsum = self.do_pipeline.consumer_wait(NUM_PENDING=1)
+
+            if not is_skip:
+                # Compute P
+                rP = compute_p(rPlog2)
+
+                # Compute dP
+                acc_dP = gl.zeros(
+                    [self.config.TILE_N, self.config.TILE_M], gl.float32, self.config.mma_dp_layout
+                )
+                acc_dP = gemm(
+                    acc=acc_dP,
+                    sA=sV,
+                    sB=sdO.permute((1, 0)),
+                    lhs_layout=mma_dp_lhs_layout,
+                    rhs_layout=mma_dp_rhs_layout,
+                )
+
+                # Compute dS
+                rdS = compute_ds(
+                    gl.convert_layout(rP, self.config.mma_dp_layout),
+                    acc_dP,
+                    sdPsum.load(self.config.mma_dp_col_layout),
+                )
+
+                # Store P and dS
+                sP, sdS = self.pds_pipeline.producer_acquire(iter)
+                sP.store(rP.to(sQ.dtype))
+                sdS.store(rdS.to(sQ.dtype))
+
+                # Synchronize P and dS
+                self.pds_pipeline.producer_commit()
+
+                # Compute dV
+                acc_dV = gemm(
+                    acc=acc_dV,
+                    sA=sP,
+                    sB=sdO,
+                    lhs_layout=mma_dv_lhs_layout,
+                    rhs_layout=mma_dv_rhs_layout,
+                )
+
+                # Compute dK
+                acc_dK = gemm(
+                    acc=acc_dK,
+                    sA=sdS,
+                    sB=sQ,
+                    lhs_layout=mma_dk_lhs_layout,
+                    rhs_layout=mma_dk_rhs_layout,
+                )
+
+                # Compute dQ
+                acc_dQ = gl.zeros(
+                    [self.config.TILE_K, self.config.TILE_M], gl.float32, self.config.mma_dq_layout
+                )
+                acc_dQ = gemm(
+                    acc=acc_dQ,
+                    sA=sK.permute((1, 0)),
+                    sB=sdS,
+                    lhs_layout=mma_dq_lhs_layout,
+                    rhs_layout=mma_dq_rhs_layout,
+                )
+
+                # Store dQ
+                # TODO: fused make_ptrs and per-address_atomic_add to avoid spilling
+                gdQaccum = self.ptrs_sched.make_dq_accum_ptrs(self.config, self.work, m_block)
+                gl.atomic_add(gdQaccum, acc_dQ, sem="relaxed")
+
+            # Load next dO
+            sdO_next, sdPsum_next = self.do_pipeline.producer_acquire()
+            pdO_next = self.ptrs_sched.make_do_predicate(
+                self.config, self.work, next_m_block, is_last=is_next_last, mask=has_next
+            )
+            gdO_next = self.ptrs_sched.make_do_ptrs(self.config, self.work, next_m_block)
+            async_load(
+                sdO_next,
+                gdO_next,
+                mask=pdO_next,
+            )
+
+            # Load next dPsum
+            pdPsum_next = self.ptrs_sched.make_dpsum_predicate(
+                self.config, self.work, next_m_block, is_last=is_next_last, mask=has_next
+            )
+            gdPsum_next = self.ptrs_sched.make_dpsum_ptrs(self.config, self.work, next_m_block)
+            async_load(
+                sdPsum_next,
+                gdPsum_next,
+                mask=pdPsum_next,
+            )
+
+            # Commit next dO and dPsum group
+            self.do_pipeline.producer_commit()
+
+        return acc_dK, acc_dV
+
+    @gluon.jit
+    def epilogue(self, acc_dK, acc_dV):
+        if not self.config.IS_SPLIT_QO and self.config.QHEAD_PER_KVHEAD == 1:
+            # Reuse K/V for the dK/dV epilogue after all shared-memory reads.
+            gl.barrier()
+            sdK, sdV = self.kv_pipeline.get_tile()
+
+        # Store dV
+        if self.config.IS_SPLIT_QO or self.config.QHEAD_PER_KVHEAD > 1:
+            rdV = acc_dV
+        else:
+            sdV.store(acc_dV.to(sdV.dtype))
+            gl.barrier()
+            rdV = sdV.load(self.config.copy_dv_layout)
+        pdV = self.ptrs_sched.make_dv_predicate(self.config, self.work)
+        gdV = self.ptrs_sched.make_dv_ptrs(self.config, self.work)
+        if self.config.QHEAD_PER_KVHEAD > 1:
+            gl.atomic_add(
+                gdV,
+                rdV,
+                mask=pdV,
+                sem="relaxed",
+            )
+        else:
+            gl.store(gdV, rdV, mask=pdV)
+
+        # Scale dK
+        acc_dK = acc_dK * self.config.softmax_scale
+
+        # Store dK
+        if self.config.IS_SPLIT_QO or self.config.QHEAD_PER_KVHEAD > 1:
+            rdK = acc_dK
+        else:
+            sdK.store(acc_dK.to(sdK.dtype))
+            gl.barrier()
+            rdK = sdK.load(self.config.copy_dk_layout)
+        pdK = self.ptrs_sched.make_dk_predicate(self.config, self.work)
+        gdK = self.ptrs_sched.make_dk_ptrs(self.config, self.work)
+        if self.config.QHEAD_PER_KVHEAD > 1:
+            gl.atomic_add(
+                gdK,
+                rdK,
+                mask=pdK,
+                sem="relaxed",
+            )
+        else:
+            gl.store(gdK, rdK, mask=pdK)
 
 
 @triton.heuristics(
@@ -553,12 +695,12 @@ def _bwd_sm80_kernel(
     )
     sK = gl.allocate_shared_memory(
         element_ty=mK.dtype.element_ty,
-        shape=[TILE_N, TILE_K],
+        shape=[1, TILE_N, TILE_K],
         layout=sK_layout,
     )
     sV = gl.allocate_shared_memory(
         element_ty=mV.dtype.element_ty,
-        shape=[TILE_N, TILE_K],
+        shape=[1, TILE_N, TILE_K],
         layout=sV_layout,
     )
     sLSE = gl.allocate_shared_memory(
@@ -568,7 +710,7 @@ def _bwd_sm80_kernel(
     )
     sdO = gl.allocate_shared_memory(
         element_ty=mdO.dtype.element_ty,
-        shape=[TILE_M, TILE_K],
+        shape=[1, TILE_M, TILE_K],
         layout=sdO_layout,
     )
     sdPsum = gl.allocate_shared_memory(
@@ -578,156 +720,44 @@ def _bwd_sm80_kernel(
     )
     sP = gl.allocate_shared_memory(
         element_ty=mQ.dtype.element_ty,
-        shape=[TILE_N, TILE_M],
+        shape=[1, TILE_N, TILE_M],
         layout=sP_layout,
     )
     sdS = gl.allocate_shared_memory(
         element_ty=mQ.dtype.element_ty,
-        shape=[TILE_N, TILE_M],
+        shape=[1, TILE_N, TILE_M],
         layout=sdS_layout,
     )
 
-    # Initialize the Q stage for the asynchronous copy pipeline
-    q_stage = gl.to_tensor(0)
+    # Initialize the load pipelines
+    kv_pipeline = PipelineCpAsyncSM80.create((sK, sV))
+    q_pipeline = PipelineCpAsyncSM80.create((sQ, sLSE))
+    do_pipeline = PipelineCpAsyncSM80.create((sdO, sdPsum))
 
-    # Initialize accumulators
-    acc_dK = gl.zeros([TILE_N, TILE_K], gl.float32, config.mma_dk_layout)
-    acc_dV = gl.zeros([TILE_N, TILE_K], gl.float32, config.mma_dv_layout)
+    # Initialize the MMA operand pipeline
+    pds_pipeline = PipelineAsyncMmaSM80.create((sP, sdS))
 
-    # Load K
-    pK = ptrs_sched.make_k_predicate(config, work)
-    gK = ptrs_sched.make_k_ptrs(config, work)
-    async_copy.async_load(
-        sK,
-        gK,
-        mask=pK,
-        cache_modifier=".cg",
-        eviction_policy="evict_last",
+    # Create kernel
+    kernel = FlashAttentionBackwardSm80(
+        config,
+        work,
+        block_sched,
+        ptrs_sched,
+        mask_sched,
+        kv_pipeline,
+        q_pipeline,
+        do_pipeline,
+        pds_pipeline,
     )
 
-    # Load V
-    pV = ptrs_sched.make_v_predicate(config, work)
-    gV = ptrs_sched.make_v_ptrs(config, work)
-    async_copy.async_load(
-        sV,
-        gV,
-        mask=pV,
-        cache_modifier=".cg",
-        eviction_policy="evict_last",
-    )
+    # Prologue
+    kernel.prologue()
 
-    # Commit K and V group
-    async_copy.commit_group()
+    # Mainloop
+    acc_dK, acc_dV = kernel.mainloop()
 
-    # Prime the Q/dO pipeline
-    m_block = block_sched.get_m_block(0)
-    is_last = block_sched.num_m_blocks == 1
-
-    # Load Q
-    pQ = ptrs_sched.make_q_predicate(config, work, m_block, is_last=is_last)
-    gQ = ptrs_sched.make_q_ptrs(config, work, m_block)
-    async_copy.async_load(
-        sQ.index(q_stage),
-        gQ,
-        mask=pQ,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Load LSE
-    pLSE = ptrs_sched.make_lse_predicate(config, work, m_block, is_last=is_last)
-    gLSE = ptrs_sched.make_lse_ptrs(config, work, m_block)
-    async_copy.async_load(
-        sLSE.index(q_stage),
-        gLSE,
-        mask=pLSE,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Commit Q and LSE group
-    async_copy.commit_group()
-
-    # Load dO
-    pdO = ptrs_sched.make_do_predicate(config, work, m_block, is_last=is_last)
-    gdO = ptrs_sched.make_do_ptrs(config, work, m_block)
-    async_copy.async_load(
-        sdO,
-        gdO,
-        mask=pdO,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Load dPsum
-    pdPsum = ptrs_sched.make_dpsum_predicate(config, work, m_block, is_last=is_last)
-    gdPsum = ptrs_sched.make_dpsum_ptrs(config, work, m_block)
-    async_copy.async_load(
-        sdPsum.index(0),
-        gdPsum,
-        mask=pdPsum,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Commit dO and dPsum group
-    async_copy.commit_group()
-
-    # Process m_block
-    for iter in range(block_sched.num_m_blocks):
-        acc_dK, acc_dV = _bwd_inner_sm80_kernel(
-            config,
-            work,
-            ptrs_sched,
-            mask_sched,
-            sQ,
-            sK,
-            sV,
-            sLSE,
-            sdO,
-            sdPsum,
-            sP,
-            sdS,
-            acc_dK,
-            acc_dV,
-            block_sched.get_m_block(iter),
-            block_sched.get_m_block(iter + 1),
-            q_stage,
-            has_next=iter + 1 < block_sched.num_m_blocks,
-            is_next_last=iter + 2 == block_sched.num_m_blocks,
-        )
-        q_stage = 1 - q_stage
-
-    # Store dV
-    if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1:
-        rdV = acc_dV
-    else:
-        sV.store(acc_dV.to(sV.dtype))
-        gl.barrier()
-        rdV = sV.load(config.copy_dv_layout)
-    pdV = ptrs_sched.make_dv_predicate(config, work)
-    gdV = ptrs_sched.make_dv_ptrs(config, work)
-    if config.QHEAD_PER_KVHEAD > 1:
-        gl.atomic_add(gdV, rdV, mask=pdV, sem="relaxed")
-    else:
-        gl.store(gdV, rdV, mask=pdV)
-
-    # Scale dK
-    acc_dK = acc_dK * softmax_scale
-
-    # Store dK
-    if config.IS_SPLIT_QO or config.QHEAD_PER_KVHEAD > 1:
-        rdK = acc_dK
-    else:
-        sK.store(acc_dK.to(sK.dtype))
-        gl.barrier()
-        rdK = sK.load(config.copy_dk_layout)
-    pdK = ptrs_sched.make_dk_predicate(config, work)
-    gdK = ptrs_sched.make_dk_ptrs(config, work)
-    if config.QHEAD_PER_KVHEAD > 1:
-        gl.atomic_add(gdK, rdK, mask=pdK, sem="relaxed")
-    else:
-        gl.store(gdK, rdK, mask=pdK)
+    # Epilogue
+    kernel.epilogue(acc_dK, acc_dV)
 
 
 def _flash_attn_backward_sm80(

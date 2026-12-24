@@ -5,11 +5,10 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from flash_sparse_attn.ops.gluon.scheduler import (
-    AttnFwdWork,
     AttnFwdConfig,
+    AttnFwdWork,
     AttnFwdBlockScheduler,
     AttnFwdPointerScheduler,
     AttnMaskScheduler,
@@ -30,133 +29,229 @@ from flash_sparse_attn.ops.gluon.utils import (
 )
 from flash_sparse_attn.ops.gluon.launch_grid import get_fwd_grid
 from flash_sparse_attn.ops.gluon.kernel_repr import fwd_repr
-from flash_sparse_attn.ops.gluon.ampere_helpers import gemm, gemm_rs
+from flash_sparse_attn.ops.gluon.pipeline import PipelineCpAsyncSM80
+from flash_sparse_attn.ops.gluon.ampere_helpers import (
+    async_load,
+    gemm,
+    gemm_rs,
+)
 from flash_sparse_attn.ops.gluon.flash_fwd_combine import _flash_attn_fwd_combine
 
 
-@gluon.jit
-def _fwd_inner_sm80_kernel(
-    config: AttnFwdConfig,
-    work: AttnFwdWork,
-    ptrs_sched: AttnFwdPointerScheduler,
-    mask_sched: AttnMaskScheduler,
-    softmax_sched: AttnSoftmaxScheduler,
-    sQ,
-    sK,
-    sV,
-    row_max,
-    row_sum,
-    acc_O,
-    n_block,
-    next_n_block,
-    k_stage,
-    is_first,
-    has_next,
-):
-    # MMA operand layouts
-    mma_s_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_s_layout,
-        k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
-    )
-    mma_s_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_s_layout,
-        k_width=max(32 // sK.dtype.primitive_bitwidth, 1),
-    )
-    mma_o_lhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0,
-        parent=config.mma_o_layout,
-        k_width=max(32 // sV.dtype.primitive_bitwidth, 1),
-    )
-    mma_o_rhs_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1,
-        parent=config.mma_o_layout,
-        k_width=max(32 // sV.dtype.primitive_bitwidth, 1),
-    )
+@gluon.aggregate
+class FlashAttentionForwardSm80:
+    config: AttnFwdConfig
+    work: AttnFwdWork
+    block_sched: AttnFwdBlockScheduler
+    ptrs_sched: AttnFwdPointerScheduler
+    mask_sched: AttnMaskScheduler
+    q_pipeline: PipelineCpAsyncSM80
+    k_pipeline: PipelineCpAsyncSM80
+    v_pipeline: PipelineCpAsyncSM80
 
-    # TODO: Support a CTA-uniform issue predicate for both copy and commit_group to reduce empty copy in last iteration.
+    @gluon.jit
+    def prologue(self):
+        # Load Q
+        (sQ,) = self.q_pipeline.producer_acquire()
+        pQ = self.ptrs_sched.make_q_predicate(self.config, self.work)
+        gQ = self.ptrs_sched.make_q_ptrs(self.config, self.work)
+        async_load(
+            sQ,
+            gQ,
+            mask=pQ,
+            CACHE_MODIFIER=".ca",
+            EVICTION_POLICY="evict_last",
+        )
 
-    # Wait for Q and K
-    async_copy.wait_group(1)
-    gl.barrier()
+        # Commit Q group
+        self.q_pipeline.producer_commit()
 
-    # Load next K
-    pK_next = ptrs_sched.make_k_predicate(config, work, next_n_block, is_first=False, mask=has_next)
-    gK_next = ptrs_sched.make_k_ptrs(config, work, next_n_block)
-    async_copy.async_load(
-        sK.index(1 - k_stage),
-        gK_next,
-        mask=pK_next,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
+        # Prime the K/V pipeline
+        n_block = self.block_sched.get_n_block(0)
 
-    # Commit next K group
-    async_copy.commit_group()
+        # Load K
+        (sK,) = self.k_pipeline.producer_acquire()
+        pK = self.ptrs_sched.make_k_predicate(self.config, self.work, n_block, is_first=True)
+        gK = self.ptrs_sched.make_k_ptrs(self.config, self.work, n_block)
+        async_load(
+            sK,
+            gK,
+            mask=pK,
+        )
 
-    # Compute S
-    acc_S = gl.zeros([config.TILE_M, config.TILE_N], gl.float32, config.mma_s_layout)
-    acc_S = gemm(
-        acc_S,
-        sQ,
-        sK.index(k_stage).permute((1, 0)),
-        lhs_layout=mma_s_lhs_layout,
-        rhs_layout=mma_s_rhs_layout,
-    )
+        # Commit K group
+        self.k_pipeline.producer_commit()
 
-    # Apply mask to S
-    acc_S = mask_sched.apply_mask(config, work, acc_S, n_block)
+        # Load V
+        (sV,) = self.v_pipeline.producer_acquire()
+        pV = self.ptrs_sched.make_v_predicate(self.config, self.work, n_block, is_first=True)
+        gV = self.ptrs_sched.make_v_ptrs(self.config, self.work, n_block)
+        async_load(
+            sV,
+            gV,
+            mask=pV,
+        )
 
-    row_max_curr = gl.max(acc_S, axis=1)
-    if config.IS_SPARSE:
-        row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
-        is_skip = ~is_first & reduce_pred(row_predicates, SCOPE="warp")
-    else:
-        is_skip: gl.constexpr = False
+        # Commit V group
+        self.v_pipeline.producer_commit()
 
-    # Wait for V
-    async_copy.wait_group(1)
-    gl.barrier()
+    @gluon.jit
+    def mainloop(self):
+        # Create softmax scheduler
+        softmax_sched = AttnSoftmaxScheduler.create(
+            self.config, self.work, self.block_sched.num_n_blocks
+        )
 
-    # TODO: recheck sparse local with ConSan once it stops inserting CTA barriers
-    # around the warp-conditional sV loads in gemm_rs.
-    # https://github.com/triton-lang/triton/issues/13258
-    if not is_skip:
-        # Apply online softmax
-        row_max, safe_max, row_scale = softmax_sched.update_row_scale(row_max, row_max_curr)
-        rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
-        rP = compute_p(rPlog2)
-        row_sum = accumulate_row_sum(row_sum, rP, row_scale)
+        # Initialize accumulators
+        row_max = gl.full(
+            [self.config.TILE_M], float("-inf"), gl.float32, self.config.mma_s_row_layout
+        )
+        row_sum = gl.zeros([self.config.TILE_M], gl.float32, self.config.mma_s_row_layout)
+        acc_O = gl.zeros(
+            [self.config.TILE_M, self.config.TILE_K], gl.float32, self.config.mma_o_layout
+        )
 
-        # Rescale O accumulator
+        # Process n_block
+        for iter in range(self.block_sched.num_n_blocks):
+            n_block = self.block_sched.get_n_block(iter)
+            next_n_block = self.block_sched.get_n_block(iter + 1)
+            has_next = iter + 1 < self.block_sched.num_n_blocks
+
+            # Waiting for K also covers the resident Q group.
+            (sK,) = self.k_pipeline.consumer_wait(iter, NUM_PENDING=1)
+            (sQ,) = self.q_pipeline.get_tile()
+
+            # MMA operand layouts
+            mma_s_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_s_layout,
+                k_width=max(32 // sQ.dtype.primitive_bitwidth, 1),
+            )
+            mma_s_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_s_layout,
+                k_width=max(32 // sK.dtype.primitive_bitwidth, 1),
+            )
+
+            # TODO: Use a CTA-uniform predicate for copy and commit_group to skip the tail copy.
+
+            # Load next K
+            (sK_next,) = self.k_pipeline.producer_acquire(iter + 1)
+            pK_next = self.ptrs_sched.make_k_predicate(
+                self.config, self.work, next_n_block, is_first=False, mask=has_next
+            )
+            gK_next = self.ptrs_sched.make_k_ptrs(self.config, self.work, next_n_block)
+            async_load(
+                sK_next,
+                gK_next,
+                mask=pK_next,
+            )
+
+            # Commit next K group
+            self.k_pipeline.producer_commit()
+
+            # Compute S
+            acc_S = gl.zeros(
+                [self.config.TILE_M, self.config.TILE_N], gl.float32, self.config.mma_s_layout
+            )
+            acc_S = gemm(
+                acc_S,
+                sQ,
+                sK.permute((1, 0)),
+                lhs_layout=mma_s_lhs_layout,
+                rhs_layout=mma_s_rhs_layout,
+            )
+
+            # Apply mask to S
+            acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, n_block)
+
+            row_max_curr = gl.max(acc_S, axis=1)
+            if self.config.IS_SPARSE:
+                # Determine skip condition
+                row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
+                is_skip = (iter != 0) & reduce_pred(row_predicates, SCOPE="warp")
+            else:
+                is_skip: gl.constexpr = False
+
+            # Wait for V
+            (sV,) = self.v_pipeline.consumer_wait(NUM_PENDING=1)
+            mma_o_lhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=0,
+                parent=self.config.mma_o_layout,
+                k_width=max(32 // sV.dtype.primitive_bitwidth, 1),
+            )
+            mma_o_rhs_layout: gl.constexpr = gl.DotOperandLayout(
+                operand_index=1,
+                parent=self.config.mma_o_layout,
+                k_width=max(32 // sV.dtype.primitive_bitwidth, 1),
+            )
+
+            # TODO: recheck sparse local with ConSan once it stops inserting CTA barriers
+            # around the warp-conditional sV loads in gemm_rs.
+            # https://github.com/triton-lang/triton/issues/13258
+            if not is_skip:
+                # Apply online softmax
+                row_max, safe_max, row_scale = softmax_sched.update_row_scale(row_max, row_max_curr)
+                rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
+                rP = compute_p(rPlog2)
+                row_sum = accumulate_row_sum(row_sum, rP, row_scale)
+
+                # Rescale O accumulator
+                acc_O = rescale_o(acc_O, row_scale)
+
+                # Compute O
+                acc_O = gemm_rs(
+                    acc_O,
+                    rP,
+                    sV,
+                    lhs_layout=mma_o_lhs_layout,
+                    rhs_layout=mma_o_rhs_layout,
+                )
+            self.v_pipeline.consumer_release()
+
+            # Load next V
+            (sV_next,) = self.v_pipeline.producer_acquire()
+            pV_next = self.ptrs_sched.make_v_predicate(
+                self.config, self.work, next_n_block, is_first=False, mask=has_next
+            )
+            gV_next = self.ptrs_sched.make_v_ptrs(self.config, self.work, next_n_block)
+            async_load(
+                sV_next,
+                gV_next,
+                mask=pV_next,
+            )
+
+            # Commit next V group
+            self.v_pipeline.producer_commit()
+
+        # Finalize softmax
+        row_scale = AttnSoftmaxScheduler.finalize_scale(self.config, row_sum)
+        rLSE = AttnSoftmaxScheduler.finalize_lse(self.config, row_max, row_sum)
+
+        # Finalize rescale
         acc_O = rescale_o(acc_O, row_scale)
 
-        # Compute O
-        acc_O = gemm_rs(
-            acc_O,
-            rP,
-            sV,
-            lhs_layout=mma_o_lhs_layout,
-            rhs_layout=mma_o_rhs_layout,
-        )
-    gl.barrier()
+        return rLSE, acc_O
 
-    # Load next V
-    pV_next = ptrs_sched.make_v_predicate(config, work, next_n_block, is_first=False, mask=has_next)
-    gV_next = ptrs_sched.make_v_ptrs(config, work, next_n_block)
-    async_copy.async_load(
-        sV,
-        gV_next,
-        mask=pV_next,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
+    @gluon.jit
+    def epilogue(self, rLSE, acc_O):
+        # Store LSE
+        pLSE = self.ptrs_sched.make_lse_predicate(self.config, self.work)
+        gLSE = self.ptrs_sched.make_lse_ptrs(self.config, self.work)
+        rLSE = gl.convert_layout(rLSE, self.config.mma_o_row_layout)
+        gl.store(gLSE, rLSE, mask=pLSE)
 
-    # Commit next V group
-    async_copy.commit_group()
-
-    return row_max, row_sum, acc_O
+        # Keep split partials in FP32. Reuse Q for the final output only.
+        if self.config.IS_SPLIT_KV:
+            rO = acc_O
+        else:
+            (sO,) = self.q_pipeline.get_tile()
+            sO.store(acc_O.to(sO.dtype))
+            gl.barrier()
+            rO = sO.load(self.config.copy_o_layout)
+        pO = self.ptrs_sched.make_out_predicate(self.config, self.work)
+        gO = self.ptrs_sched.make_out_ptrs(self.config, self.work)
+        gl.store(gO, rO, mask=pO)
 
 
 @triton.heuristics(
@@ -362,9 +457,6 @@ def _fwd_sm80_kernel(
     # Create mask scheduler
     mask_sched = AttnMaskScheduler.create(config, work, block_sched)
 
-    # Create softmax scheduler
-    softmax_sched = AttnSoftmaxScheduler.create(config, work, block_sched.num_n_blocks)
-
     # Allocate shared memory
     sQ_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for(
         block_shape=[TILE_M, TILE_K],
@@ -380,7 +472,7 @@ def _fwd_sm80_kernel(
     )
     sQ = gl.allocate_shared_memory(
         element_ty=mQ.dtype.element_ty,
-        shape=[TILE_M, TILE_K],
+        shape=[1, TILE_M, TILE_K],
         layout=sQ_layout,
     )
     sK = gl.allocate_shared_memory(
@@ -390,108 +482,35 @@ def _fwd_sm80_kernel(
     )
     sV = gl.allocate_shared_memory(
         element_ty=mV.dtype.element_ty,
-        shape=[TILE_N, TILE_K],
+        shape=[1, TILE_N, TILE_K],
         layout=sV_layout,
     )
 
-    # Initialize accumulators
-    row_max = gl.full([TILE_M], float("-inf"), gl.float32, config.mma_s_row_layout)
-    row_sum = gl.zeros([TILE_M], gl.float32, config.mma_s_row_layout)
-    acc_O = gl.zeros([TILE_M, TILE_K], gl.float32, config.mma_o_layout)
+    # Initialize the load pipelines
+    q_pipeline = PipelineCpAsyncSM80.create((sQ,))
+    k_pipeline = PipelineCpAsyncSM80.create((sK,))
+    v_pipeline = PipelineCpAsyncSM80.create((sV,))
 
-    # Initialize the K stage for the asynchronous copy pipeline
-    k_stage = gl.to_tensor(0)
-
-    # Load Q
-    pQ = ptrs_sched.make_q_predicate(config, work)
-    gQ = ptrs_sched.make_q_ptrs(config, work)
-    async_copy.async_load(
-        sQ,
-        gQ,
-        mask=pQ,
-        cache_modifier=".ca",
-        eviction_policy="evict_last",
+    # Create kernel
+    kernel = FlashAttentionForwardSm80(
+        config,
+        work,
+        block_sched,
+        ptrs_sched,
+        mask_sched,
+        q_pipeline,
+        k_pipeline,
+        v_pipeline,
     )
 
-    # Commit Q group
-    async_copy.commit_group()
+    # Prologue
+    kernel.prologue()
 
-    # Prime the K/V pipeline
-    n_block = block_sched.get_n_block(0)
+    # Mainloop
+    rLSE, acc_O = kernel.mainloop()
 
-    # Load K
-    pK = ptrs_sched.make_k_predicate(config, work, n_block, is_first=True)
-    gK = ptrs_sched.make_k_ptrs(config, work, n_block)
-    async_copy.async_load(
-        sK.index(k_stage),
-        gK,
-        mask=pK,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Commit K group
-    async_copy.commit_group()
-
-    # Load V
-    pV = ptrs_sched.make_v_predicate(config, work, n_block, is_first=True)
-    gV = ptrs_sched.make_v_ptrs(config, work, n_block)
-    async_copy.async_load(
-        sV,
-        gV,
-        mask=pV,
-        cache_modifier=".cg",
-        eviction_policy="evict_first",
-    )
-
-    # Commit V group
-    async_copy.commit_group()
-
-    # Process n_block
-    for iter in range(block_sched.num_n_blocks):
-        row_max, row_sum, acc_O = _fwd_inner_sm80_kernel(
-            config,
-            work,
-            ptrs_sched,
-            mask_sched,
-            softmax_sched,
-            sQ,
-            sK,
-            sV,
-            row_max,
-            row_sum,
-            acc_O,
-            block_sched.get_n_block(iter),
-            block_sched.get_n_block(iter + 1),
-            k_stage,
-            is_first=iter == 0,
-            has_next=iter + 1 < block_sched.num_n_blocks,
-        )
-        k_stage = 1 - k_stage
-
-    # Finalize softmax
-    row_scale = AttnSoftmaxScheduler.finalize_scale(config, row_sum)
-    rLSE = AttnSoftmaxScheduler.finalize_lse(config, row_max, row_sum)
-
-    # Store LSE
-    pLSE = ptrs_sched.make_lse_predicate(config, work)
-    gLSE = ptrs_sched.make_lse_ptrs(config, work)
-    rLSE = gl.convert_layout(rLSE, config.mma_o_row_layout)
-    gl.store(gLSE, rLSE, mask=pLSE)
-
-    # Finalize rescale
-    acc_O = rescale_o(acc_O, row_scale)
-
-    # Store O
-    if IS_SPLIT_KV:
-        rO = acc_O
-    else:
-        sQ.store(acc_O.to(sQ.dtype))
-        gl.barrier()
-        rO = sQ.load(config.copy_o_layout)
-    pO = ptrs_sched.make_out_predicate(config, work)
-    gO = ptrs_sched.make_out_ptrs(config, work)
-    gl.store(gO, rO, mask=pO)
+    # Epilogue
+    kernel.epilogue(rLSE, acc_O)
 
 
 def _flash_attn_forward_sm80(

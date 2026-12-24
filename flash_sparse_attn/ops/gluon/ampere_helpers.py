@@ -1,11 +1,43 @@
 # Copyright (c) 2026, Jingze Shi.
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.ampere import mma_v2
+from triton.experimental.gluon.language import _core
+from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
+
+
+@_core.builtin
+def async_load(
+    tile, ptrs, mask=None, CACHE_MODIFIER=".cg", EVICTION_POLICY="evict_first", _semantic=None
+):
+    """
+    Issue a global-to-SMEM copy without committing the copy group.
+
+    :param tile: destination SMEM tile
+    :param ptrs: source pointers in global memory
+    :param mask: optional predicate for each source element
+    :param CACHE_MODIFIER: cache modifier for the global load
+    :param EVICTION_POLICY: cache eviction hint for the global load
+    :param _semantic: compiler context supplied by Gluon for the copy operation
+    """
+    async_copy.async_load(
+        tile,
+        ptrs,
+        mask=mask,
+        cache_modifier=CACHE_MODIFIER,
+        eviction_policy=EVICTION_POLICY,
+        _semantic=_semantic,
+    )
 
 
 @gluon.jit
 def reshape_acc_to_frgA(acc):
+    """
+    Split an accumulator along N for use as the register A operand of the next MMA.
+
+    :param acc: register tile of shape [M, N] with N in {16, 32, 64, 128}
+
+    :return: tuple of [M, 16] fragments in increasing K order
+    """
     MMA_K: gl.constexpr = 16
     TILE_M: gl.constexpr = acc.shape[0]
     TILE_N: gl.constexpr = acc.shape[1]
@@ -50,6 +82,19 @@ def gemm(
     hook_fn=None,
     hook_args=(),
 ):
+    """
+    Accumulate SMEM x SMEM tiles, preloading the next K step before each MMA.
+
+    :param acc: initial register accumulator
+    :param sA: left SMEM tile of shape [M, K]
+    :param sB: right SMEM tile of shape [K, N]
+    :param lhs_layout: register layout for the A fragments
+    :param rhs_layout: register layout for the B fragments
+    :param hook_fn: optional hook called once after the first MMA
+    :param hook_args: positional arguments for the hook
+
+    :return: updated register accumulator
+    """
     MMA_K: gl.constexpr = 16
     TILE_K: gl.constexpr = sA.shape[1]
     rA = sA.slice(0, MMA_K, dim=1).load(lhs_layout)
@@ -77,6 +122,19 @@ def gemm_rs(
     hook_fn=None,
     hook_args=(),
 ):
+    """
+    Accumulate register x SMEM tiles, converting A to the B dtype one K step at a time.
+
+    :param acc: initial register accumulator
+    :param rA: left register tile of shape [M, K]
+    :param sB: right SMEM tile of shape [K, N]
+    :param lhs_layout: register layout for the A fragments
+    :param rhs_layout: register layout for the B fragments
+    :param hook_fn: optional hook called once after the first MMA
+    :param hook_args: positional arguments for the hook
+
+    :return: updated register accumulator
+    """
     MMA_K: gl.constexpr = 16
     TILE_K: gl.constexpr = rA.shape[1]
     frgA = reshape_acc_to_frgA(rA)
@@ -105,6 +163,20 @@ def atomic_add(
     offs_k,
     TILE_MN: gl.constexpr,
 ):
+    """
+    Atomically add an FP32 tile to global memory without reading back the old values.
+
+    All addresses must be valid, including any padding in the last block.
+
+    :param base_ptr: base pointer to the FP32 accumulator
+    :param values: register tile to add
+    :param mn_block: block index along the sequence dimension
+    :param stride_seq: sequence stride in elements
+    :param offs_mn: row offsets within the block
+    :param offs_k: column offsets along the contiguous dimension
+    :param TILE_MN: number of sequence rows per block
+    """
+    # Form each 64-bit address at the reduction rather than keeping a pointer tile live.
     base_addr = (base_ptr + mn_block * TILE_MN * stride_seq).to(gl.uint64)
     element_offsets = offs_mn[:, None] * stride_seq + offs_k[None, :]
     # gl.inline_asm_elementwise(
