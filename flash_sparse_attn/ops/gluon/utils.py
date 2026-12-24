@@ -150,6 +150,7 @@ def num_splits_heuristic(
     is_local: bool = False,
     window_near: int = 1024,
     window_sink: int = 64,
+    cta_group_size: int = 1,
 ) -> int:
     """
     Determine the number of splits.
@@ -165,9 +166,12 @@ def num_splits_heuristic(
     :param is_local: Whether local attention is used.
     :param window_near: Near-diagonal token count shared by all KV heads.
     :param window_sink: Sink token count shared by all KV heads.
+    :param cta_group_size: Number of CTAs cooperating on one work tile.
 
     :return: Number of splits.
     """
+    # Estimate concurrent work tiles assuming one resident CTA per SM.
+    num_cta_groups = max(num_SMs // cta_group_size, 1)
     total_parallel_blocks = (
         batch_size * num_heads_parallel * triton.cdiv(seqlen_parallel, TILE_PARALLEL)
     )
@@ -185,18 +189,18 @@ def num_splits_heuristic(
         sink_blocks = triton.cdiv(window_sink, TILE_LOOP)
         max_split_blocks = max(distant_blocks + near_blocks + sink_blocks, 1)
         effective_loop_blocks = min(num_loop_blocks, max_split_blocks)
-    max_splits = 1 << (max(num_SMs, 1).bit_length() - 1)
+    max_splits = 1 << (num_cta_groups.bit_length() - 1)
     if (
-        total_parallel_blocks >= num_SMs
+        total_parallel_blocks >= num_cta_groups
         or effective_loop_blocks <= TILE_PARALLEL // TILE_LOOP
-        or (effective_loop_blocks <= 2 and total_parallel_blocks >= num_SMs // 8)
+        or (effective_loop_blocks <= 2 and total_parallel_blocks >= num_cta_groups // 8)
     ):
         # 1 means no splitting
         return 1
     num_splits = max(
         1,
         min(
-            num_SMs * TILE_PARALLEL // (TILE_LOOP * max(total_parallel_blocks, 1)),
+            num_cta_groups * TILE_PARALLEL // (TILE_LOOP * max(total_parallel_blocks, 1)),
             max_splits,
             effective_loop_blocks,
         ),
