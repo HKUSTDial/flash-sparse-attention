@@ -3,6 +3,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.extra import libdevice
 
+from flash_sparse_attn.ops.gluon.blackwell_helpers import exp2_mixed
+
 
 @gluon.constexpr_function
 def _warp_all_asm(outputs, inputs):
@@ -344,15 +346,20 @@ def compute_plog2(
 @gluon.jit
 def compute_p(
     rPlog2: gl.tensor,
+    EXP2_GROUP_SIZE: gl.constexpr = 0,
 ) -> gl.tensor:
     """
     Compute FP32 probabilities for a tile or fragment.
 
     :param rPlog2: shifted forward scores or backward log2 probabilities
     :type rPlog2: tensor
+    :param EXP2_GROUP_SIZE: group size for mixed exp2, or zero to use hardware exp2 throughout
+    :type EXP2_GROUP_SIZE: int
 
     :return: FP32 probabilities in the input layout
     """
+    if EXP2_GROUP_SIZE:
+        return exp2_mixed(rPlog2, EXP2_GROUP_SIZE)
     return exp2(rPlog2)
 
 

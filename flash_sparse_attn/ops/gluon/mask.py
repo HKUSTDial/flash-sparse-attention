@@ -5,6 +5,13 @@ from triton.experimental.gluon import language as gl
 
 @gluon.constexpr_function
 def get_mask_atom_stride(layout):
+    if isinstance(layout, gl.DistributedLinearLayout):
+        # TMEM 32x32b loads place 32 contiguous score columns in each thread.
+        assert layout.reg_bases[:5] == [[0, 1 << i] for i in range(5)], (
+            "SM100 packed masks require 32 contiguous columns per thread"
+        )
+        return 1, 1
+
     assert isinstance(layout, gl.NVMMADistributedLayout), (
         "Packed masks require an NVIDIA MMA layout"
     )
