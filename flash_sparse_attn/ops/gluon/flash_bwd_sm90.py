@@ -346,8 +346,7 @@ class FlashAttentionBackwardSm90:
             )
 
         # Reuse dQ for the dK/dV epilogue after all pending reductions.
-        self.dq_pipeline.producer_tail()
-        gl.barrier()
+        self.dq_pipeline.producer_tail(REUSE=True)
 
         # Store dV
         (sdV,) = self.dkv_pipeline.producer_acquire(0)
