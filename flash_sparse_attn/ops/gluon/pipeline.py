@@ -361,6 +361,11 @@ class PipelineCpAsyncSM80:
         """
         gl.barrier(_semantic=_semantic)
 
+    @gluon.jit
+    def consumer_tail(self):
+        """Synchronize consumers before reusing resident shared memory."""
+        self.consumer_release()
+
 
 @gluon.aggregate
 class PipelineAsyncMmaSM80:
