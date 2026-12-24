@@ -1124,6 +1124,7 @@ def _bwd_sm90_kernel(
     softmax_scale,
     softmax_threshold,
     head_dim,
+    num_heads,
     QHEAD_PER_KVHEAD: gl.constexpr,
     NUM_SPLITS: gl.constexpr,
     IS_CAUSAL: gl.constexpr,
@@ -1170,8 +1171,7 @@ def _bwd_sm90_kernel(
 
     # Create grid index
     grid_idx = AttnBwdGridIndex.create(
-        seqlen_q=seqlen_q,
-        head_dim=head_dim,
+        num_heads=num_heads,
         NUM_SPLITS=NUM_SPLITS,
         QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
         IS_SPLIT_QO=IS_SPLIT_QO,
@@ -1662,6 +1662,9 @@ def _flash_attn_backward_sm90(
         num_heads_q=num_heads_q,
         batch_size=batch_size,
         num_splits=num_splits,
+        seqlen_q=seqlen_q,
+        head_dim=head_dim,
+        is_lpt=True,
     )
 
     # Launch the kernel
@@ -1686,6 +1689,7 @@ def _flash_attn_backward_sm90(
         softmax_scale,
         softmax_threshold,
         head_dim,
+        num_heads_q,
         QHEAD_PER_KVHEAD=qhead_per_kvhead,
         NUM_SPLITS=num_splits,
         IS_CAUSAL=is_causal,
@@ -1864,6 +1868,9 @@ def _flash_attn_varlen_backward_sm90(
         num_heads_q=num_heads_q,
         batch_size=batch_size,
         num_splits=num_splits,
+        seqlen_q=seqlen_q,
+        head_dim=head_dim,
+        is_lpt=True,
     )
 
     # Setup TMA descriptors
@@ -1963,6 +1970,7 @@ def _flash_attn_varlen_backward_sm90(
         softmax_scale,
         softmax_threshold,
         head_dim,
+        num_heads_q,
         QHEAD_PER_KVHEAD=qhead_per_kvhead,
         NUM_SPLITS=num_splits,
         IS_CAUSAL=is_causal,

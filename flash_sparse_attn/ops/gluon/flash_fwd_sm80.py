@@ -211,6 +211,7 @@ def _fwd_sm80_kernel(
     softmax_scale,
     softmax_threshold,
     head_dim,
+    num_heads,
     QHEAD_PER_KVHEAD: gl.constexpr,
     PACK_GQA: gl.constexpr,
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr,
@@ -274,8 +275,7 @@ def _fwd_sm80_kernel(
 
     # Create grid index
     grid_idx = AttnFwdGridIndex.create(
-        seqlen_k=seqlen_k,
-        head_dim=head_dim,
+        num_heads=num_heads,
         NUM_SPLITS=NUM_SPLITS,
         QHEAD_PER_KVHEAD=QHEAD_PER_KVHEAD,
         PACK_GQA=PACK_GQA,
@@ -847,6 +847,9 @@ def _flash_attn_forward_sm80(
         num_heads_kv=num_heads_kv,
         pack_gqa=pack_gqa,
         num_splits=num_splits,
+        seqlen_k=seqlen_k,
+        head_dim=head_dim,
+        is_lpt=not pack_gqa and not is_split_kv,
     )
 
     # Launch the kernel
@@ -883,6 +886,7 @@ def _flash_attn_forward_sm80(
         softmax_scale,
         softmax_threshold,
         head_dim,
+        num_heads_kv if pack_gqa else num_heads_q,
         QHEAD_PER_KVHEAD=qhead_per_kvhead,
         PACK_GQA=pack_gqa,
         QHEAD_PER_KVHEAD_PACKGQA=qhead_per_kvhead_packgqa,
@@ -1022,6 +1026,9 @@ def _flash_attn_varlen_forward_sm80(
         num_heads_kv=num_heads_kv,
         pack_gqa=pack_gqa,
         num_splits=num_splits,
+        seqlen_k=seqlen_k,
+        head_dim=head_dim,
+        is_lpt=not pack_gqa and not is_split_kv,
     )
 
     # Launch the kernel
@@ -1058,6 +1065,7 @@ def _flash_attn_varlen_forward_sm80(
         softmax_scale,
         softmax_threshold,
         head_dim,
+        num_heads_kv if pack_gqa else num_heads_q,
         QHEAD_PER_KVHEAD=qhead_per_kvhead,
         PACK_GQA=pack_gqa,
         QHEAD_PER_KVHEAD_PACKGQA=qhead_per_kvhead_packgqa,
