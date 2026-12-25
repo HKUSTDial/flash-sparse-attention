@@ -390,6 +390,7 @@ def flash_attn_varlen_func(
     :param is_split_qo: Whether to enable split-QO for backward occupancy.
     :param is_quant: Whether the inputs are quantized. If True, query_scale, key_scale, and value_scale must be provided or will be computed from the input tensors.
     :param pack_gqa: Whether to pack grouped-query attention.
+    :param softmax_scale: Optional scaling factor for the softmax. If None, defaults to 1/sqrt(head_dim).
     :param window_sizes: Optional tensor of shape [num_kv_heads, 4] with columns [window_sink, window_left, window_right, window_near] for local attention. If None, a heuristic is used.
     :param softmax_threshold: Optional threshold for sparse attention. If None, a heuristic is used.
     :param num_kv_splits: Optional split count used when split-KV is enabled. If None, a heuristic is used.
@@ -397,13 +398,13 @@ def flash_attn_varlen_func(
     :param query_scale: Optional per-tensor scale for query dequantization.
     :param key_scale: Optional per-tensor scale for key dequantization.
     :param value_scale: Optional per-tensor scale for value dequantization.
-    :param seqused_q: Optional tensor of shape [total_seqlen_q] indicating the actual sequence lengths for queries. If provided, overrides cu_seqlens_q for masking.
-    :param seqused_k: Optional tensor of shape [total_seqlen_k] indicating the actual sequence lengths for keys/values. If provided, overrides cu_seqlens_k for masking.
+    :param seqused_q: Optional tensor of shape [batch_size] indicating the actual sequence lengths for query.
+    :param seqused_k: Optional tensor of shape [batch_size] indicating the actual sequence lengths for keys/values.
     :param is_autotune: If True, use the cached launch config when present, on cache miss, run autotune and store the selected config. If False, use default launch config.
     :param skip_checks: Whether to skip input validation checks for faster performance.
     :param return_lse: Whether to return the logsumexp tensor for numerical stability analysis. If True, returns a tuple (out, lse). If False, returns only out.
 
-    :returns: If return_lse is False, returns out with shape [total_seqlen_q, num_heads_q, head_dim]. If return_lse is True, returns a tuple (out, lse), where lse has shape [total_seqlen_q, num_heads_q].
+    :returns: If return_lse is False, returns out with shape [total_seqlen_q, num_heads_q, head_dim]. If return_lse is True, returns a tuple (out, lse), where lse has shape [num_heads_q, total_seqlen_q].
     """
     return FlashAttnVarlenFunc.apply(
         query,
