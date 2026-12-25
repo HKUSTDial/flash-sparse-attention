@@ -33,12 +33,13 @@ Flash-Sparse-Attention 是一个高性能的可训练稀疏注意力实现, 将 
 
 ## 后端支持
 
-| 后端 | 选择方式 |
+| 后端 | 导入时的选择规则 |
 |---|---|
-| Gluon | SM80 和 SM90 默认使用 |
-| Triton | 其他架构默认使用 |
+| Gluon | SM80、SM90、SM100 系列默认使用 |
+| Triton | 在其他架构上，或导入时 CUDA 不可用的情况下默认使用 |
+| CuTe | 可选，用于基准测试，不会自动选择 |
 
-**完整API文档请参考 [这里](https://hkustdial.github.io/flash-sparse-attention/)**
+[完整 API 文档](https://hkustdial.github.io/flash-sparse-attention/)
 
 # 安装
 
@@ -216,6 +217,7 @@ from flash_sparse_attn.ops.triton.interface import flash_attn_func as triton_fla
 # 基准测试
 
 基准测试脚本位于 [tests](tests/) 下, 用于评估前向、反向和解码三类场景下的性能。
+在仓库根目录运行 `pip install ".[dev]"` 安装测试依赖。如需同时运行 CuTe 基准测试，请使用 `pip install ".[dev,cute]"`。
 
 ## 前向传播性能
 

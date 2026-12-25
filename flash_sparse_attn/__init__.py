@@ -12,7 +12,7 @@ else:
     from flash_sparse_attn.ops.triton.interface import flash_attn_func, flash_attn_varlen_func
 
 
-__version__ = "2.0.7"
+__version__ = "2.0.8"
 
 
 __all__ = [
