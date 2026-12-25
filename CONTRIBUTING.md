@@ -77,7 +77,7 @@ We're always looking for improvements to the documentation that make it more cle
 
 Before writing any code, we strongly advise you to search through the existing PRs or issues to make sure nobody is already working on the same thing.
 
-You will need basic `git` proficiency to contribute to FSA. You'll need **Python 3.8+** and **CUDA 11.8+** to contribute.
+You will need basic `git` proficiency to contribute to FSA. You'll need **Python 3.12+** and **CUDA 11.8+** to contribute.
 
 ### Development Setup
 
@@ -123,8 +123,8 @@ You will need basic `git` proficiency to contribute to FSA. You'll need **Python
    FSA also includes performance benchmarks. Run them to ensure your changes don't regress performance:
 
    ```bash
-   python benchmarks/forward_performance.py
-   python benchmarks/forward_equivalence.py
+   python tests/benchmark_forward.py --backend triton
+   python tests/benchmark_forward.py --backend gluon
    ```
 
    For CUDA development, ensure your changes compile across supported architectures:
@@ -157,7 +157,7 @@ You will need basic `git` proficiency to contribute to FSA. You'll need **Python
 
 ### Tests
 
-An extensive test suite is included to test the library behavior and performance. Tests can be found in the [tests](https://github.com/HKUSTDial/flash-sparse-attention/tree/main/tests) folder and benchmarks in the [benchmarks](https://github.com/HKUSTDial/flash-sparse-attention/tree/main/benchmarks) folder.
+An extensive test suite is included to test the library behavior and performance. Both tests and benchmark scripts can be found in the [tests](https://github.com/HKUSTDial/flash-sparse-attention/tree/main/tests) folder.
 
 We use `pytest` for testing. From the root of the repository, run:
 
@@ -165,11 +165,7 @@ We use `pytest` for testing. From the root of the repository, run:
 python -m pytest tests/ -v
 ```
 
-For performance testing:
-
-```bash
-python -m pytest benchmarks/ -v
-```
+For performance testing, see the [benchmarking commands in the README](README.md#benchmarking).
 
 ### CUDA Development Guidelines
 
