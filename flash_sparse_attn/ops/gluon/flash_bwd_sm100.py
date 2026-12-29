@@ -383,7 +383,7 @@ class FlashAttentionBackwardSm100:
                 if self.config.IS_SPARSE:
                     # The first iteration initializes dK and dV even if all rows vote to skip
                     is_skip = self.skip_barrier.reduce_and(
-                        (iter != 0) & softmax_sched.prob_skip(rPlog2, PRED_SCOPE="partition")
+                        (iter != 0) & softmax_sched.prob_skip(rPlog2)
                     )
                 else:
                     is_skip = False

@@ -333,25 +333,25 @@ class FlashAttentionForwardSm100:
             # Apply mask to S
             acc_S = mask_sched.apply_mask(self.config, work, acc_S, n_block)
 
+            row_skip = None
             row_max_curr = gl.max(acc_S, axis=1)
             if self.config.IS_SPARSE:
-                # Determine the skip condition for each row
-                row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
+                # Determine skip condition
+                row_skip, is_skip = softmax_sched.score_skip(
+                    self.config, row_max_curr, row_max, row_sum
+                )
+                # Initialize tO on the first PV
+                is_skip = ~is_first & is_skip
 
             # Update the running row maximum and rescale factor
             row_max_new, safe_max, row_scale = softmax_sched.update_row_scale(
                 row_max,
                 row_max_curr,
+                row_skip=row_skip,
                 RESCALE_THRESHOLD=8.0,
             )
             if self.config.IS_SPARSE:
-                # Reduce PV (bit 0) and O rescale (bit 1) requests together
-                flags = gl.reduce_or(
-                    gl.where(row_predicates, 0, 1) | gl.where(row_scale != 1.0, 2, 0), axis=0
-                )
-                # The first iteration initializes O even if all rows vote to skip
-                is_skip = (not is_first) & ((flags & 1) == 0)
-                rescale = (not is_skip) & ((flags & 2) != 0)
+                rescale = (not is_skip) & gl.any(row_scale != 1.0)
                 self.p_pipeline.producer_store_skip(is_skip, Q_STAGE)
             else:
                 is_skip: gl.constexpr = False
@@ -361,8 +361,6 @@ class FlashAttentionForwardSm100:
             if not is_first:
                 if not self.config.IS_SPARSE:
                     # Rows with no previous finite score still have a zero O accumulator.
-                    # TODO: use gl.warp_any once Gluon supports warp-local control flow.
-                    # https://github.com/triton-lang/triton/issues/13250
                     rescale = gl.any((row_scale != 1.0) & (row_sum > 0.0))
                 if rescale:
                     for i in gl.static_range(self.config.TILE_K // 16):
