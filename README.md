@@ -34,12 +34,13 @@ Flash-Sparse-Attention is a high-performance trainable sparse attention implemen
 
 ## Backend Support
 
-| Backend | Selection |
+| Backend | Selection at import time |
 |---|---|
-| Gluon | Default on SM80 and SM90 |
-| Triton | Default on other architectures |
+| Gluon | Default on SM80, SM90, and SM100 families |
+| Triton | Default on other architectures or when CUDA is unavailable |
+| CuTe | Optional for benchmarking; never selected automatically |
 
-**For complete API documentation, please refer to [here](https://hkustdial.github.io/flash-sparse-attention/)**
+[Full API documentation](https://hkustdial.github.io/flash-sparse-attention/)
 
 # Installation
 
@@ -218,6 +219,7 @@ The following benchmarks cover forward, backward, and decode workloads, using Fl
 # Benchmarking
 
 Benchmark scripts are located under [tests](tests/), covering forward, backward, and decoding performance.
+From the repository root, run `pip install ".[dev]"` for tests or `pip install ".[dev,cute]"` to include CuTe benchmarks.
 
 ## Forward Performance
 

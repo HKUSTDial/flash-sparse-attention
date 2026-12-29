@@ -29,7 +29,7 @@ def attention_backend(request):
     if name == "gluon":
         if not torch.cuda.is_available():
             pytest.skip("Gluon requires CUDA")
-        if torch.cuda.get_device_capability()[0] not in (8, 9):
-            pytest.skip("Gluon tests currently target SM80 and SM90")
+        if torch.cuda.get_device_capability()[0] not in (8, 9, 10):
+            pytest.skip("Gluon tests currently target SM80, SM90, and SM100")
 
     return get_attention_backend(name)
