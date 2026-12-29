@@ -6,61 +6,6 @@ from triton.experimental.gluon.language.extra import libdevice
 from flash_sparse_attn.ops.gluon.blackwell_helpers import exp2_mixed
 
 
-@gluon.constexpr_function
-def _warp_all_asm(outputs, inputs):
-    (result,) = outputs
-    (predicates,) = inputs
-    instructions = [
-        "{",
-        "    .reg .pred p_local;",
-        "    setp.eq.u32 p_local, 0, 0;",
-    ]
-    instructions.extend(f"    and.pred p_local, p_local, {predicate};" for predicate in predicates)
-    instructions.extend(
-        [
-            f"    vote.sync.all.pred {result[0]}, p_local, 0xffffffff;",
-            "}",
-        ]
-    )
-    return "\n".join(instructions)
-
-
-@gluon.jit
-def warp_all(predicates):
-    # TODO: replace this inline asm with gl.warp_all once Gluon supports warp-local control flow.
-    # https://github.com/triton-lang/triton/issues/13250
-    return gl.inline_asm(
-        _warp_all_asm,
-        constraints=("=b", "b"),
-        args=[predicates],
-        result_types=gl.int1,
-        is_pure=False,
-    )
-
-
-@gluon.jit
-def reduce_pred(
-    predicates: gl.tensor,
-    SCOPE: gl.constexpr = None,
-) -> gl.tensor:
-    """
-    Reduce predicates with logical AND over the selected synchronization scope.
-
-    :param predicates: boolean predicate tensor of any rank
-    :type predicates: tensor
-    :param SCOPE: reduction scope, "warp", "cta", "partition", or None to skip reduction
-    :type SCOPE: str
-
-    :return: boolean indicating whether all predicates in the selected scope are true
-    """
-    if SCOPE == "warp":
-        return warp_all(predicates)
-    elif SCOPE == "cta" or SCOPE == "partition":
-        return gl.all(predicates)
-    else:
-        return predicates
-
-
 @gluon.jit
 def rcp(
     x: gl.tensor,
@@ -177,6 +122,7 @@ def update_row_scale(
     row_max: gl.tensor,
     row_max_curr: gl.tensor,
     scale_log2: gl.tensor,
+    row_skip: gl.tensor = None,
     CHECK_INF: gl.constexpr = False,
     RESCALE_THRESHOLD: gl.constexpr = None,
 ) -> tuple[gl.tensor, gl.tensor, gl.tensor]:
@@ -189,6 +135,8 @@ def update_row_scale(
     :type row_max_curr: tensor
     :param scale_log2: score scale in log2 units
     :type scale_log2: tensor
+    :param row_skip: rows that must not contribute to the online softmax
+    :type row_skip: tensor or None
     :param CHECK_INF: replace -inf only in the arithmetic reference
     :type CHECK_INF: bool
     :param RESCALE_THRESHOLD: log2 increase allowed before rescaling, or None to always rescale
@@ -198,6 +146,9 @@ def update_row_scale(
     :return safe_max: reference for computing the current probabilities
     :return row_scale: scale for the previous row sum and output
     """
+    if row_skip is not None:
+        row_max_curr = gl.where(row_skip, float("-inf"), row_max_curr)
+
     row_max_new = gl.maximum(row_max, row_max_curr)
     # Keep -inf across fully masked tiles until the first finite score arrives.
     safe_max = check_neginf(row_max_new) if CHECK_INF else row_max_new
@@ -208,6 +159,10 @@ def update_row_scale(
         row_max_new = gl.where(keep_max, row_max, row_max_new)
         safe_max = gl.where(keep_max, row_max, safe_max)
         row_scale = gl.where(keep_max, 1.0, row_scale)
+
+    if row_skip is not None:
+        # Zero P through the softmax bias without changing the running maximum
+        safe_max = gl.where(row_skip, float("inf"), safe_max)
     return row_max_new, safe_max, row_scale
 
 
@@ -420,8 +375,9 @@ def score_skip(
     row_sum: gl.tensor,
     scale_log2: gl.tensor,
     softmax_threshold_log2: gl.tensor,
+    offs_m: gl.tensor = None,
     FAST_MATH: gl.constexpr = True,
-) -> gl.tensor:
+) -> tuple[gl.tensor, gl.tensor]:
     """
     Determine which rows can skip the current score tile.
 
@@ -435,10 +391,13 @@ def score_skip(
     :type scale_log2: tensor
     :param softmax_threshold_log2: threshold in log2-domain for block-level skip
     :type softmax_threshold_log2: tensor
+    :param offs_m: tile-relative logical query indices for prefix reduction
+    :type offs_m: tensor or None
     :param FAST_MATH: use approximate FTZ log2
     :type FAST_MATH: bool
 
-    :return: per-row skip predicates
+    :return row_skip: rows preceding the first required query
+    :return is_skip: whether the entire compute partition can skip
     """
     # Compute scaled differences to new row max
     row_max_diff_log2 = (row_max_curr - row_max) * scale_log2
@@ -446,19 +405,29 @@ def score_skip(
     # Compute approximate final probability with current row max diff and row sum
     row_max_diff_log2 -= log2(row_sum, FAST_MATH=FAST_MATH)
 
-    # Padded rows and fully masked tiles abstain. A real row must keep its first finite tile.
-    return (
+    # A real row must keep its first finite tile
+    row_predicates = (
         (softmax_threshold_log2 == float("inf"))
         | (row_max_curr == float("-inf"))
         | ((row_sum > 0.0) & (row_max_diff_log2 < softmax_threshold_log2))
     )
+
+    if offs_m is not None:
+        TILE_M: gl.constexpr = offs_m.shape[0]
+        indices = gl.where(row_predicates, TILE_M, offs_m)
+        row_update_start = gl.min(indices, axis=0)
+        row_skip = offs_m < row_update_start
+        is_skip = row_update_start == TILE_M
+    else:
+        row_skip: gl.constexpr = None
+        is_skip = gl.all(row_predicates)
+    return row_skip, is_skip
 
 
 @gluon.jit
 def prob_skip(
     rPlog2: gl.tensor,
     softmax_threshold_log2: gl.tensor,
-    PRED_SCOPE: gl.constexpr = None,
 ) -> gl.tensor:
     """
     Determine whether the current probability can be skipped.
@@ -467,10 +436,11 @@ def prob_skip(
     :type rPlog2: tensor
     :param softmax_threshold_log2: threshold in log2-domain for block-level skip
     :type softmax_threshold_log2: tensor
-    :param PRED_SCOPE: predicate reduction scope
-    :type PRED_SCOPE: str
 
     :return: boolean indicating whether this block can be skipped
     """
-    # Update skip condition based on threshold
-    return reduce_pred(rPlog2 < softmax_threshold_log2[None, :], SCOPE=PRED_SCOPE)
+    # TODO: In causal backward, later queries can change the block vote and thus
+    # earlier queries' gradient contributions. Mask skipped prefixes to -inf in
+    # rPlog2 before EXP2 and use the block vote only to skip physical work.
+    # Recheck gradient accuracy and P spills when tuning the mask granularity.
+    return gl.all(rPlog2 < softmax_threshold_log2[None, :])

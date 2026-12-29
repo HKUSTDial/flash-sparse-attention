@@ -210,7 +210,7 @@ class FlashAttentionBackwardSm90:
                 is_skip: gl.constexpr = False
             else:
                 # Determine skip condition
-                is_skip = softmax_sched.prob_skip(rPlog2, PRED_SCOPE="partition")
+                is_skip = softmax_sched.prob_skip(rPlog2)
 
                 # Wait for dO
                 (sdO,) = self.do_pipeline.consumer_wait(iter)

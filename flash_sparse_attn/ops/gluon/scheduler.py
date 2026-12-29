@@ -3994,6 +3994,7 @@ class AttnSoftmaxScheduler:
         self,
         row_max: gl.tensor,
         row_max_curr: gl.tensor,
+        row_skip: gl.tensor = None,
         RESCALE_THRESHOLD: gl.constexpr = None,
     ) -> tuple[gl.tensor, gl.tensor, gl.tensor]:
         """
@@ -4003,6 +4004,8 @@ class AttnSoftmaxScheduler:
         :type row_max: tensor
         :param row_max_curr: maximum score per row of the current tile
         :type row_max_curr: tensor
+        :param row_skip: rows that must not contribute to the online softmax
+        :type row_skip: tensor or None
         :param RESCALE_THRESHOLD: log2 increase allowed before rescaling, or None to always rescale
         :type RESCALE_THRESHOLD: float or None
 
@@ -4014,8 +4017,9 @@ class AttnSoftmaxScheduler:
             row_max,
             row_max_curr,
             self.softmax_scale_log2,
-            self.CHECK_INF,
-            RESCALE_THRESHOLD,
+            row_skip=row_skip,
+            CHECK_INF=self.CHECK_INF,
+            RESCALE_THRESHOLD=RESCALE_THRESHOLD,
         )
 
     @gluon.jit
@@ -4095,14 +4099,17 @@ class AttnSoftmaxScheduler:
     @gluon.jit
     def score_skip(
         self,
+        config: AttnFwdConfig,
         row_max_curr: gl.tensor,
         row_max: gl.tensor,
         row_sum: gl.tensor,
         FAST_MATH: gl.constexpr = True,
-    ) -> gl.tensor:
+    ) -> tuple[gl.tensor, gl.tensor]:
         """
-        Determine which rows can skip the current score tile.
+        Determine which rows can skip the current tile.
 
+        :param config: forward configuration
+        :type config: AttnFwdConfig
         :param row_max_curr: maximum score per row of the current tile
         :type row_max_curr: tensor
         :param row_max: running maximum values per row
@@ -4112,14 +4119,20 @@ class AttnSoftmaxScheduler:
         :param FAST_MATH: use approximate FTZ log2
         :type FAST_MATH: bool
 
-        :return: per-row skip predicates
+        :return row_skip: rows preceding the first required query
+        :return is_skip: whether the entire compute partition can skip
         """
+        offs_m = None
+        if config.IS_CAUSAL or config.IS_LOCAL:
+            offs_m = config.mma_s_row_m_offs() // config.QHEAD_PER_KVHEAD_PACKGQA
+
         return score_skip(
             row_max_curr=row_max_curr,
             row_max=row_max,
             row_sum=row_sum,
             scale_log2=self.softmax_scale_log2,
             softmax_threshold_log2=self.softmax_threshold_log2,
+            offs_m=offs_m,
             FAST_MATH=FAST_MATH,
         )
 
@@ -4127,20 +4140,16 @@ class AttnSoftmaxScheduler:
     def prob_skip(
         self,
         rPlog2: gl.tensor,
-        PRED_SCOPE: gl.constexpr = None,
     ) -> gl.tensor:
         """
         Determine whether the current block can be skipped based on the softmax threshold.
 
         :param rPlog2: attention probabilities tensor in log2-domain
         :type rPlog2: tensor
-        :param PRED_SCOPE: predicate reduction scope
-        :type PRED_SCOPE: str
 
         :return is_skip: boolean indicating whether the block can be skipped
         """
         return prob_skip(
             rPlog2=rPlog2,
             softmax_threshold_log2=self.softmax_threshold_log2,
-            PRED_SCOPE=PRED_SCOPE,
         )

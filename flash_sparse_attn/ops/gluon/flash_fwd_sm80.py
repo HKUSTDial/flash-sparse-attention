@@ -18,7 +18,6 @@ from flash_sparse_attn.ops.gluon.softmax import (
     compute_p,
     accumulate_row_sum,
     rescale_o,
-    reduce_pred,
 )
 
 from flash_sparse_attn.ops.gluon.assert_inputs import assert_fwd_inputs
@@ -169,9 +168,11 @@ class FlashAttentionForwardSm80:
             row_max_curr = gl.max(acc_S, axis=1)
             if self.config.IS_SPARSE:
                 # Determine skip condition
-                row_predicates = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
-                is_skip = (iter != 0) & reduce_pred(row_predicates, SCOPE="warp")
+                row_skip, is_skip = softmax_sched.score_skip(
+                    self.config, row_max_curr, row_max, row_sum
+                )
             else:
+                row_skip = None
                 is_skip: gl.constexpr = False
 
             # Wait for V
@@ -187,12 +188,11 @@ class FlashAttentionForwardSm80:
                 k_width=max(32 // sV.dtype.primitive_bitwidth, 1),
             )
 
-            # TODO: recheck sparse local with ConSan once it stops inserting CTA barriers
-            # around the warp-conditional sV loads in gemm_rs.
-            # https://github.com/triton-lang/triton/issues/13258
             if not is_skip:
                 # Apply online softmax
-                row_max, safe_max, row_scale = softmax_sched.update_row_scale(row_max, row_max_curr)
+                row_max, safe_max, row_scale = softmax_sched.update_row_scale(
+                    row_max, row_max_curr, row_skip=row_skip
+                )
                 rPlog2 = softmax_sched.compute_plog2(acc_S, row_max=safe_max)
                 rP = compute_p(rPlog2)
                 row_sum = accumulate_row_sum(row_sum, rP, row_scale)
