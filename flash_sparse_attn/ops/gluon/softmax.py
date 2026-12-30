@@ -349,18 +349,18 @@ def get_softmax_threshold(
     FAST_MATH: gl.constexpr = True,
 ) -> gl.tensor:
     """
-    Compute the softmax threshold for each query row.
+    Compute the softmax threshold shared by a query tile.
 
     :param softmax_threshold: dimensionless multiple of uniform attention
     :type softmax_threshold: tensor
-    :param visible_len: visible key length per query row
+    :param visible_len: visible key length bound for the query tile
     :type visible_len: tensor
     :param IS_LOG2: return the threshold in the log2 domain
     :type IS_LOG2: bool
     :param FAST_MATH: use approximate FTZ log2
     :type FAST_MATH: bool
 
-    :return: softmax threshold of shape [TILE_M]
+    :return: scalar softmax threshold
     """
     threshold = gl.maximum(gl.minimum(softmax_threshold / visible_len, 1.0), 0.0)
     if not IS_LOG2:
@@ -405,11 +405,11 @@ def score_skip(
     # Compute approximate final probability with current row max diff and row sum
     row_max_diff_log2 -= log2(row_sum, FAST_MATH=FAST_MATH)
 
-    # A real row must keep its first finite tile
+    # The first finite tile has a log2 estimate of +inf since the running sum is zero.
     row_predicates = (
         (softmax_threshold_log2 == float("inf"))
         | (row_max_curr == float("-inf"))
-        | ((row_sum > 0.0) & (row_max_diff_log2 < softmax_threshold_log2))
+        | (row_max_diff_log2 < softmax_threshold_log2)
     )
 
     if offs_m is not None:
@@ -430,17 +430,16 @@ def prob_skip(
     softmax_threshold_log2: gl.tensor,
 ) -> gl.tensor:
     """
-    Determine whether the current probability can be skipped.
+    Determine whether the current key block can be skipped.
 
-    :param rPlog2: attention probabilities in log2-domain of shape [TILE_M, TILE_N]
+    :param rPlog2: log2 probabilities of shape [TILE_N, TILE_M]
     :type rPlog2: tensor
-    :param softmax_threshold_log2: threshold in log2-domain for block-level skip
+    :param softmax_threshold_log2: scalar query tile threshold in log2-domain
     :type softmax_threshold_log2: tensor
 
-    :return: boolean indicating whether this block can be skipped
+    :return is_skip: whether the entire compute partition can skip
     """
-    # TODO: In causal backward, later queries can change the block vote and thus
-    # earlier queries' gradient contributions. Mask skipped prefixes to -inf in
-    # rPlog2 before EXP2 and use the block vote only to skip physical work.
-    # Recheck gradient accuracy and P spills when tuning the mask granularity.
-    return gl.all(rPlog2 < softmax_threshold_log2[None, :])
+    # TODO: Use gl.first_true to mask the skipped query prefix before EXP2.
+    # Until then, later queries can change earlier gradient contributions
+    # through the block-wide vote in causal and local backward.
+    return gl.all(rPlog2 < softmax_threshold_log2)

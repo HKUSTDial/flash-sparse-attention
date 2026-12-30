@@ -129,13 +129,13 @@ def get_visible_len(
     m_block: gl.tensor,
     seqlen_q: gl.tensor,
     seqlen_k: gl.tensor,
-    row_offsets: gl.tensor,
     max_visible_len: gl.tensor = None,
-    IS_CAUSAL: gl.constexpr = False,
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr = 1,
+    TILE_M: gl.constexpr = None,
+    IS_CAUSAL: gl.constexpr = False,
 ) -> gl.tensor:
     """
-    Compute the visible key length per query row, optionally capped by the softmax state.
+    Compute the visible key length bound shared by a query tile.
 
     :param m_block: current block index along the M dimension
     :type m_block: tensor
@@ -143,27 +143,28 @@ def get_visible_len(
     :type seqlen_q: tensor
     :param seqlen_k: sequence length of the key
     :type seqlen_k: tensor
-    :param row_offsets: row offsets for the current block
-    :type row_offsets: tensor
     :param max_visible_len: maximum number of keys assigned to the current softmax state
     :type max_visible_len: tensor, optional
-    :param IS_CAUSAL: boolean flag indicating if the attention is causal
-    :type IS_CAUSAL: bool
     :param QHEAD_PER_KVHEAD_PACKGQA: ratio of query heads to key/value heads for packed GQA
     :type QHEAD_PER_KVHEAD_PACKGQA: int
+    :param TILE_M: number of rows in the logical query tile, including packed heads
+    :type TILE_M: int
+    :param IS_CAUSAL: boolean flag indicating if the attention is causal
+    :type IS_CAUSAL: bool
 
-    :return: FP32 lengths of shape [TILE_M], possibly nonpositive for causal prefixes
+    :return: scalar FP32 length, at least one even for an empty causal prefix
     """
     if IS_CAUSAL:
-        q_idx = m_block * row_offsets.shape[0] + row_offsets
+        # Use the fixed tile end so extending a partial tile does not change its threshold
+        q_end = (m_block + 1) * TILE_M
         if QHEAD_PER_KVHEAD_PACKGQA > 1:
-            q_idx //= QHEAD_PER_KVHEAD_PACKGQA
-        visible_len = q_idx + seqlen_k - seqlen_q + 1
+            q_end = gl.cdiv(q_end, QHEAD_PER_KVHEAD_PACKGQA)
+        visible_len = q_end + seqlen_k - seqlen_q
     else:
-        visible_len = row_offsets * 0 + seqlen_k
+        visible_len = seqlen_k
     if max_visible_len is not None:
         visible_len = gl.minimum(visible_len, max_visible_len)
-    return visible_len.to(gl.float32)
+    return gl.maximum(visible_len, 1).to(gl.float32)
 
 
 @gluon.jit

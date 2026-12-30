@@ -366,8 +366,6 @@ class AttnFwdConfig:
     :type mma_o_row_layout: layout or None
     :param mma_o_col_layout: column slice of the O MMA layout, or None if unused
     :type mma_o_col_layout: layout or None
-    :param softmax_threshold_layout: 1D layout for per-query sparse thresholds
-    :type softmax_threshold_layout: layout
     :param PACK_GQA: boolean flag indicating if packed GQA is enabled
     :type PACK_GQA: bool
     :param QHEAD_PER_KVHEAD_PACKGQA: query rows per token, or one without packing
@@ -437,7 +435,6 @@ class AttnFwdConfig:
     mma_s_col_layout: gl.constexpr
     mma_o_row_layout: gl.constexpr
     mma_o_col_layout: gl.constexpr
-    softmax_threshold_layout: gl.constexpr
     PACK_GQA: gl.constexpr
     QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr
     NUM_SPLITS: gl.constexpr
@@ -622,7 +619,6 @@ class AttnFwdConfig:
         mma_o_col_layout: gl.constexpr = (
             gl.SliceLayout(0, mma_o_layout) if mma_o_layout is not None else None
         )
-        softmax_threshold_layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
 
         if IS_QUANT:
             q_scale = gl.load(query_scale)
@@ -668,7 +664,6 @@ class AttnFwdConfig:
             mma_s_col_layout,
             mma_o_row_layout,
             mma_o_col_layout,
-            softmax_threshold_layout,
             PACK_GQA,
             QHEAD_PER_KVHEAD_PACKGQA,
             NUM_SPLITS,
@@ -1177,8 +1172,6 @@ class AttnBwdConfig:
     :type mma_dv_row_layout: layout or None
     :param mma_dv_col_layout: column slice of the dV MMA layout, or None if unused
     :type mma_dv_col_layout: layout or None
-    :param softmax_threshold_layout: 1D layout for per-query sparse thresholds
-    :type softmax_threshold_layout: layout
     :param QHEAD_PER_KVHEAD: ratio of query heads to key heads
     :type QHEAD_PER_KVHEAD: int
     :param NUM_SPLITS: number of QO splits
@@ -1262,7 +1255,6 @@ class AttnBwdConfig:
     mma_dk_col_layout: gl.constexpr
     mma_dv_row_layout: gl.constexpr
     mma_dv_col_layout: gl.constexpr
-    softmax_threshold_layout: gl.constexpr
     QHEAD_PER_KVHEAD: gl.constexpr
     NUM_SPLITS: gl.constexpr
     K_STAGES: gl.constexpr
@@ -1485,7 +1477,6 @@ class AttnBwdConfig:
         mma_dv_col_layout: gl.constexpr = (
             gl.SliceLayout(0, mma_dv_layout) if mma_dv_layout is not None else None
         )
-        softmax_threshold_layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
 
         if IS_QUANT:
             q_scale = gl.load(query_scale)
@@ -1547,7 +1538,6 @@ class AttnBwdConfig:
             mma_dk_col_layout,
             mma_dv_row_layout,
             mma_dv_col_layout,
-            softmax_threshold_layout,
             QHEAD_PER_KVHEAD,
             NUM_SPLITS,
             K_STAGES,
@@ -3852,7 +3842,7 @@ class AttnSoftmaxScheduler:
 
     :param softmax_scale_log2: score multiplier for base-2 exponentiation
     :type softmax_scale_log2: tensor
-    :param softmax_threshold_log2: per-query log2 threshold, or None for dense attention
+    :param softmax_threshold_log2: query tile log2 threshold, or None for dense attention
     :type softmax_threshold_log2: tensor or None
     :param CHECK_INF: replace -inf only in the arithmetic reference
     :type CHECK_INF: bool
@@ -3928,7 +3918,7 @@ class AttnSoftmaxScheduler:
         Q_STAGE: gl.constexpr = 0,
     ) -> gl.tensor:
         """
-        Compute per-query sparse thresholds in the score layout.
+        Compute one sparse threshold per logical query tile.
 
         :param config: forward or backward configuration
         :type config: AttnFwdConfig or AttnBwdConfig
@@ -3943,51 +3933,59 @@ class AttnSoftmaxScheduler:
         :param Q_STAGE: query stage within the forward tile
         :type Q_STAGE: int
 
-        :return: log2 thresholds along the query dimension of the score tile
+        :return: log2 threshold, with +inf for forward padding and -inf for a protected backward tile
         """
         max_visible_len = None
         if not SWAP_AB:
             q_block = config.get_q_block(work, Q_STAGE)
             TILE_M: gl.constexpr = config.TILE_M // config.Q_STAGES
-            row_layout: gl.constexpr = config.mma_s_row_layout
             QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr = config.QHEAD_PER_KVHEAD_PACKGQA
             if config.IS_LOCAL or config.IS_SPLIT_KV:
                 max_visible_len = gl.maximum(num_n_blocks, 1) * config.TILE_N
         else:
             q_block = m_block
             TILE_M: gl.constexpr = config.TILE_M
-            row_layout: gl.constexpr = config.mma_s_col_layout
             QHEAD_PER_KVHEAD_PACKGQA: gl.constexpr = 1
 
-        # Compute thresholds before broadcasting them to the MMA layout.
-        row_offsets = gl.arange(0, TILE_M, config.softmax_threshold_layout)
         visible_len = get_visible_len(
             m_block=q_block,
             seqlen_q=work.actual_seqlen_q,
             seqlen_k=work.actual_seqlen_k,
-            row_offsets=row_offsets,
             max_visible_len=max_visible_len,
-            IS_CAUSAL=config.IS_CAUSAL,
             QHEAD_PER_KVHEAD_PACKGQA=QHEAD_PER_KVHEAD_PACKGQA,
+            TILE_M=TILE_M,
+            IS_CAUSAL=config.IS_CAUSAL,
         )
         softmax_threshold_log2 = get_softmax_threshold(
             softmax_threshold=config.softmax_threshold,
             visible_len=visible_len,
             IS_LOG2=True,
         )
-        if not SWAP_AB:
+        if not SWAP_AB and not config.EVEN_M:
+            # Padded query rows must not veto a forward skip
             softmax_threshold_log2 = gl.where(
                 make_seqlen_predicate(
                     mn_block=q_block,
                     actual_seqlen=work.actual_seqlen_q,
-                    offs_mn=row_offsets,
+                    offs_mn=config.mma_s_row_m_offs(),
                     TILE_MN=TILE_M,
                     QHEAD_PER_KVHEAD_PACKGQA=QHEAD_PER_KVHEAD_PACKGQA,
                 ),
                 softmax_threshold_log2,
                 float("inf"),
             )
-        return gl.convert_layout(softmax_threshold_log2, row_layout)
+        elif SWAP_AB and (config.IS_CAUSAL or config.IS_LOCAL):
+            # Keep the tile containing the first query's sole visible key
+            row = work.actual_seqlen_q - work.actual_seqlen_k - m_block * TILE_M
+            valid = (work.n_block == 0) & (work.actual_seqlen_k > 0) & (row >= 0) & (row < TILE_M)
+            if config.IS_LOCAL:
+                valid &= (
+                    (work.window_size_sink > 0)
+                    | (work.window_size_near > 0)
+                    | ((work.window_size_right == 0) & (work.window_size_left > 0))
+                )
+            softmax_threshold_log2 = gl.where(valid, float("-inf"), softmax_threshold_log2)
+        return softmax_threshold_log2
 
     @gluon.jit
     def update_row_scale(
