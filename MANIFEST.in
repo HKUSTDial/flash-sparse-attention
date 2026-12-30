@@ -5,6 +5,9 @@ recursive-include csrc *.cpp
 recursive-include csrc *.hpp
 recursive-include csrc *.py
 
+# Triton has its own build and distribution.
+prune csrc/triton
+
 recursive-include src *.cu
 recursive-include src *.h
 recursive-include src *.cuh

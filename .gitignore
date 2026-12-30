@@ -9,13 +9,13 @@ __pycache__/
 *.so
 
 # Distribution / packaging
-bin/
+/bin/
 build/
 develop-eggs/
 dist/
 eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/

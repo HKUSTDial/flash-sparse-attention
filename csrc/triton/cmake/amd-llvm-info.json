@@ -1,0 +1,14 @@
+{
+  "llvm_hash": "1cc8189160e9fcadaed98ea3e2bcf93ede335d99",
+  "build_number": 1,
+  "sha256sum": {
+    "almalinux-arm64": "0b7108b461b6dab02d949cec329dbf30680aff3e1d791c95325971bef17a610a",
+    "almalinux-x64": "6044ff0146ea9db11f6b8dff951a088b6f1edf160ae6a0b660d2f1627871585a",
+    "macos-arm64": "9a19562f7512ed2f1cdb66bb138cce7531be1a7ee0e4566c0d40870ead6a5a3b",
+    "macos-x64": "0010ca03faaf96eb6c548ea4312bede58cd7578bc693d7ec873f2973b5342cd6",
+    "ubuntu-arm64": "eb927c78cdbc20548a2f0b85099ffe0c73bced9b39a354b3b657b9b782c0bb9c",
+    "ubuntu-x64": "3401f2de22b009b8637be0d9ee0512c4daa7f2f4d230675335cd35931bb1cab6",
+    "windows-arm64": "3f09bd0227d3de8f3588d07f471e9ac02818706cd3b64cbb33ef247632f7d2aa",
+    "windows-x64": "a3a82699b7026c2fe9b2323edc188934746d40378788e36efbc9d6a625fcd9c2"
+  }
+}
