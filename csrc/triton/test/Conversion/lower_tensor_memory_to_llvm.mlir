@@ -1,0 +1,195 @@
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=103 --triton-tensor-memory-allocation --triton-nvidia-gpu-membar='compute-capability=103 ptx-version=87' --convert-triton-gpu-to-llvm=compute-capability=103 --convert-warp-specialize-to-llvm --convert-nv-gpu-to-llvm -allow-unregistered-dialect | FileCheck %s
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=103 --triton-tensor-memory-allocation --test-print-buffer-region -allow-unregistered-dialect -verify-diagnostics=only-expected -o /dev/null
+
+
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, CGALayout = [[0, 0]]>
+
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32, "ttng.two-ctas" = true} {
+  // CHECK: ttg.shared = 8 : i32
+  // CHECK-SAME: ttg.tensor_memory_base_smem_offset = 4 : i32
+  // CHECK-LABEL: @automatic_tmem_lifecycle
+  // CHECK-DAG: %[[OFFSET:.+]] = llvm.mlir.constant(4 : i32) : i32
+  // CHECK-DAG: %[[SHMEM:.+]] = llvm.mlir.addressof @global_smem : !llvm.ptr<3>
+  // CHECK: %[[SLOT:.+]] = llvm.getelementptr %[[SHMEM]][%[[OFFSET]]]
+  // CHECK: nvvm.cluster.arrive
+  // CHECK-NEXT: nvvm.cluster.wait
+  // CHECK-NEXT: {{.*}}tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [$1], 128;", "b,r" %{{.+}}, %[[SLOT]]
+  // CHECK-NEXT: nvvm.barrier
+  // CHECK-NEXT: llvm.load %[[SLOT]]
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned
+  // CHECK: nvvm.cluster.arrive
+  // CHECK-NEXT: nvvm.cluster.wait
+  // CHECK: tcgen05.dealloc.cta_group::2.sync.aligned.b32
+  // CHECK-NOT: nvg.tensor_memory_base
+  tt.func @automatic_tmem_lifecycle() {
+    ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+    default {
+      ttg.warp_yield
+    }
+    partition0() num_warps(4) {
+      %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      ttg.inline_asm "// $0" {constraints = "r", pure = false} %a : (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>) -> ()
+      ttg.warp_return
+    } : () -> ()
+    tt.return
+  }
+
+  // CHECK-LABEL: @tmem_pipeline_stage_subslice_index
+  // CHECK-DAG: llvm.mlir.constant(128 : i32)
+  // CHECK-DAG: llvm.mlir.constant(64 : i32)
+  // CHECK: llvm.add
+  // CHECK: llvm.mul
+  // CHECK: llvm.add
+  tt.func private @tmem_pipeline_stage_subslice_index(%parent: !ttg.memdesc<5x128x64xf32, #tmem, #ttng.tensor_memory, mutable>, %index: i32) -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> attributes {"ws_num_warps" = 4 : i32} {
+    %stages = ttng.tmem_subslice %parent {offset = 2 : i32, dim = 0 : i32} : !ttg.memdesc<5x128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<2x128x64xf32, #tmem, #ttng.tensor_memory, mutable, 5x128x64>
+    %view = ttg.memdesc_index %stages[%index] : !ttg.memdesc<2x128x64xf32, #tmem, #ttng.tensor_memory, mutable, 5x128x64> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return %view : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  }
+
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
+
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // Each warp overwrites its own words of %a. One wait drains the chain
+  // even when the store to %c is predicated off.
+  // CHECK-LABEL: @tmem_store_wait_chain
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  tt.func @tmem_store_wait_chain() {
+    %true = arith.constant true
+    %false = arith.constant false
+    %data = arith.constant dense<0.0> : tensor<128x16xf32, #blocked>
+    %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %c = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %data, %c, %false : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+
+  // %a and %b may alias, so wait before the second store.
+  // CHECK-LABEL: @tmem_store_wait_unknown
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  tt.func @tmem_store_wait_unknown(%a: !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>, %b: !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>, %value: f32) {
+    %true = arith.constant true
+    %data = tt.splat %value : f32 -> tensor<128x16xf32, #blocked>
+    // expected-remark @+1 {{Buffers: unknown}}
+    ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    // expected-remark @+1 {{Buffers: unknown}}
+    ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#mixed = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
+
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // Layout conversion and reduction lower to CTA barriers. All three
+  // disjoint TMEM stores complete together before return.
+  // CHECK-LABEL: @tmem_store_wait_scratch_boundaries
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: nvvm.barrier
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: nvvm.barrier
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  tt.func @tmem_store_wait_scratch_boundaries(%input: !tt.ptr<f32>) {
+    %true = arith.constant true
+    %rows = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %base = tt.splat %input : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %ptrs = tt.addptr %base, %rows : tensor<128x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #blocked}>>, tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %values = tt.load %ptrs : tensor<128x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %column = tt.expand_dims %values {axis = 1 : i32} : tensor<128xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<128x1xf32, #blocked>
+    %data = tt.broadcast %column : tensor<128x1xf32, #blocked> -> tensor<128x16xf32, #blocked>
+    %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %c = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %converted = ttg.convert_layout %data : tensor<128x16xf32, #blocked> -> tensor<128x16xf32, #mixed>
+    ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %sum = "tt.reduce"(%converted) <{axis = 0 : i32}> ({
+    ^bb0(%lhs: f32, %rhs: f32):
+      %add = arith.addf %lhs, %rhs : f32
+      tt.reduce.return %add : f32
+    }) : (tensor<128x16xf32, #mixed>) -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #mixed}>>
+    %sum_layout = ttg.convert_layout %sum : tensor<16xf32, #ttg.slice<{dim = 0, parent = #mixed}>> -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %sum_row = tt.expand_dims %sum_layout {axis = 0 : i32} : tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x16xf32, #blocked>
+    %sum_data = tt.broadcast %sum_row : tensor<1x16xf32, #blocked> -> tensor<128x16xf32, #blocked>
+    ttng.tmem_store %sum_data, %c, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
+
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // The counter cannot publish these private tiles. Each warp pipelines
+  // its stores and load of %b and drains both kinds of transfer at exit.
+  // CHECK-LABEL: @tmem_store_wait_publication
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NEXT: nvvm.barrier
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK-NOT: nvvm.bar.warp.sync
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: mbarrier.arrive.shared::cta
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: nvvm.tcgen05.ld
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: tcgen05.st.sync.aligned
+  // CHECK-NOT: nvvm.tcgen05.wait
+  // CHECK: mbarrier.try_wait.parity.shared::cta
+  // CHECK: nvvm.tcgen05.wait <load>
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  tt.func @tmem_store_wait_publication() {
+    %true = arith.constant true
+    %phase = arith.constant 0 : i32
+    %data = arith.constant dense<0.0> : tensor<128x16xf32, #blocked>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+    %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %c = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttg.barrier local
+    ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+    ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %loaded = ttng.tmem_load %b : !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x16xf32, #blocked>
+    ttng.tmem_store %loaded, %c, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+    tt.return
+  }
+}

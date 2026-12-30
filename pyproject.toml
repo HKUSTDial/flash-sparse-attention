@@ -20,10 +20,6 @@ classifiers = [
   "Operating System :: Unix"
 ]
 
-dependencies = [
-  "triton @ git+https://github.com/triton-lang/triton.git@main",
-]
-
 [project.urls]
 Homepage = "https://github.com/HKUSTDial/flash-sparse-attention"
 Source = "https://github.com/HKUSTDial/flash-sparse-attention"

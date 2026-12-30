@@ -1,0 +1,93 @@
+#ifndef TRITON_ANALYSIS_BUFFER_INDEX_ANALYSIS_H
+#define TRITON_ANALYSIS_BUFFER_INDEX_ANALYSIS_H
+
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/Value.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "llvm/ADT/DenseMap.h"
+#include <compare>
+#include <memory>
+
+namespace mlir {
+
+class Block;
+class CFGLoopInfo;
+class Operation;
+struct BufferIndexExpr;
+struct Subslice;
+
+/// Relative coordinates of a descriptor. Two views can be disjoint even
+/// when their sets of possible physical addresses overlap.
+struct RelativeAddress {
+  const BufferIndexExpr *index = nullptr;
+  const Subslice *subslice = nullptr;
+
+  /// Compare the recorded coordinates within a single SSA binding.
+  /// Subslice bounds are relative to their common source descriptor.
+  bool disjoint(RelativeAddress other) const;
+  auto operator<=>(const RelativeAddress &) const = default;
+};
+
+/// Extends membar's slice disjointness check for multi-buffered shared-memory
+/// allocations selected by `ttg.memdesc_index`.
+///
+/// The analysis is intentionally narrow. It decomposes the dynamic slot index
+/// into `base + constantOffset`, optionally under a positive constant modulus,
+/// and proves two accesses disjoint when the expressions have the same base
+/// and different offsets modulo the same modulus. Cursors of the same block
+/// also stay disjoint if their slots start at distinct residues and advance
+/// by the same constant step on every backedge.
+/// Scalar indices follow Triton's block-programming semantics. Comparisons
+/// require the same binding of the indexed source and the index base. A
+/// source change can change both the origin and the byte stride of a slot.
+///
+/// Recognized index shapes:
+///   1. integer constants,
+///   2. `arith.addi` with one constant operand,
+///   3. `arith.remsi` with a positive constant modulus, or `arith.remui`
+///      with a power-of-two modulus,
+///   4. the pipeliner's select/cmpi one-step wrap:
+///        select(cmpi sge(base + 1, N), 0, base + 1)
+///        select(cmpi slt(base + 1, N), base + 1, 0)
+///      only when -1 <= base < N is proven.
+///
+/// For a loop-carried select/cmpi recurrence, check the range of the
+/// incoming seeds and prove that each update preserves it.
+/// Unknown arithmetic and dynamic, non-positive or nested moduli become
+/// opaque SSA bases. Unrelated bases or a change of binding leave Membar
+/// to check physical overlap.
+///
+/// This per-function analysis caches slot expressions and subslice coordinates
+/// by SSA result. `RelativeAddress` borrows both for the analysis lifetime.
+class BufferIndexAnalysis {
+public:
+  explicit BufferIndexAnalysis(FunctionOpInterface funcOp);
+  ~BufferIndexAnalysis();
+
+  /// Find the nearest subslice and slot through descriptor views.
+  RelativeAddress getRelativeAddress(Value value);
+
+  /// Returns true if `successor` may revisit definitions from `terminator`'s
+  /// dynamic iteration. This includes DFS backedges within a region and
+  /// transitions between regions of the same operation.
+  bool isBackedgeSuccessor(Operation *terminator, Block *successor) const;
+
+  /// Whether a branch enters a natural loop from outside its header's
+  /// dominance region. Restricted to the analyzed function-level CFG.
+  bool entersLoop(Operation *terminator) const;
+
+  /// Natural loops in a multi-block region. Single-block regions have no
+  /// dominance tree.
+  const CFGLoopInfo *getLoopInfo(Region *region) const;
+
+private:
+  DominanceInfo dominanceInfo;
+  mutable DenseMap<Region *, std::unique_ptr<CFGLoopInfo>> loops;
+  mutable DenseMap<Block *, unsigned> postOrder;
+  DenseMap<Value, std::unique_ptr<BufferIndexExpr>> expressions;
+  DenseMap<Value, std::unique_ptr<Subslice>> subslices;
+};
+
+} // namespace mlir
+
+#endif // TRITON_ANALYSIS_BUFFER_INDEX_ANALYSIS_H
