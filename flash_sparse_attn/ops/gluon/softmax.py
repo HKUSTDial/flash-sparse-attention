@@ -375,7 +375,6 @@ def score_skip(
     row_sum: gl.tensor,
     scale_log2: gl.tensor,
     softmax_threshold_log2: gl.tensor,
-    offs_m: gl.tensor = None,
     FAST_MATH: gl.constexpr = True,
 ) -> tuple[gl.tensor, gl.tensor]:
     """
@@ -389,14 +388,12 @@ def score_skip(
     :type row_sum: tensor
     :param scale_log2: log2 of the scaling factor to be applied to acc_S
     :type scale_log2: tensor
-    :param softmax_threshold_log2: threshold in log2-domain for block-level skip
+    :param softmax_threshold_log2: threshold in log2-domain for each query row
     :type softmax_threshold_log2: tensor
-    :param offs_m: tile-relative logical query indices for prefix reduction
-    :type offs_m: tensor or None
     :param FAST_MATH: use approximate FTZ log2
     :type FAST_MATH: bool
 
-    :return row_skip: rows preceding the first required query
+    :return row_skip: rows that skip the current online softmax update
     :return is_skip: whether the entire compute partition can skip
     """
     # Compute scaled differences to new row max
@@ -405,23 +402,15 @@ def score_skip(
     # Compute approximate final probability with current row max diff and row sum
     row_max_diff_log2 -= log2(row_sum, FAST_MATH=FAST_MATH)
 
-    # The first finite tile has a log2 estimate of +inf since the running sum is zero.
-    row_predicates = (
+    # The first finite tile has a log2 estimate of +inf since the running sum is zero
+    row_skip = (
         (softmax_threshold_log2 == float("inf"))
         | (row_max_curr == float("-inf"))
         | (row_max_diff_log2 < softmax_threshold_log2)
     )
 
-    if offs_m is not None:
-        TILE_M: gl.constexpr = offs_m.shape[0]
-        indices = gl.where(row_predicates, TILE_M, offs_m)
-        row_update_start = gl.min(indices, axis=0)
-        row_skip = offs_m < row_update_start
-        is_skip = row_update_start == TILE_M
-    else:
-        row_skip: gl.constexpr = None
-        is_skip = gl.all(row_predicates)
-    return row_skip, is_skip
+    # Only the decision to skip the entire partition is shared across rows
+    return row_skip, gl.all(row_skip)
 
 
 @gluon.jit
@@ -439,7 +428,5 @@ def prob_skip(
 
     :return is_skip: whether the entire compute partition can skip
     """
-    # TODO: Use gl.first_true to mask the skipped query prefix before EXP2.
-    # Until then, later queries can change earlier gradient contributions
-    # through the block-wide vote in causal and local backward.
+    # TODO: Support query independence
     return gl.all(rPlog2 < softmax_threshold_log2)
