@@ -410,6 +410,8 @@ def score_skip(
     )
 
     # Only the decision to skip the entire partition is shared across rows
+    # TODO: Explore Tensor Core-friendly sparsity granularity to translate
+    # independent row skips into physical MMA savings.
     return row_skip, gl.all(row_skip)
 
 
@@ -428,5 +430,8 @@ def prob_skip(
 
     :return is_skip: whether the entire compute partition can skip
     """
-    # TODO: Support query independence
+    # TODO: Preserve query independence and causal prefix invariance
+    # without expensive cross-warp reductions or forward metadata.
+    # The partition-wide vote currently allows later queries to affect
+    # earlier gradient contributions.
     return gl.all(rPlog2 < softmax_threshold_log2)
