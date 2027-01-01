@@ -4097,7 +4097,6 @@ class AttnSoftmaxScheduler:
     @gluon.jit
     def score_skip(
         self,
-        config: AttnFwdConfig,
         row_max_curr: gl.tensor,
         row_max: gl.tensor,
         row_sum: gl.tensor,
@@ -4106,8 +4105,6 @@ class AttnSoftmaxScheduler:
         """
         Determine which rows can skip the current tile.
 
-        :param config: forward configuration
-        :type config: AttnFwdConfig
         :param row_max_curr: maximum score per row of the current tile
         :type row_max_curr: tensor
         :param row_max: running maximum values per row
@@ -4117,20 +4114,15 @@ class AttnSoftmaxScheduler:
         :param FAST_MATH: use approximate FTZ log2
         :type FAST_MATH: bool
 
-        :return row_skip: rows preceding the first required query
+        :return row_skip: rows that skip the current online softmax update
         :return is_skip: whether the entire compute partition can skip
         """
-        offs_m = None
-        if config.IS_CAUSAL or config.IS_LOCAL:
-            offs_m = config.mma_s_row_m_offs() // config.QHEAD_PER_KVHEAD_PACKGQA
-
         return score_skip(
             row_max_curr=row_max_curr,
             row_max=row_max,
             row_sum=row_sum,
             scale_log2=self.softmax_scale_log2,
             softmax_threshold_log2=self.softmax_threshold_log2,
-            offs_m=offs_m,
             FAST_MATH=FAST_MATH,
         )
 

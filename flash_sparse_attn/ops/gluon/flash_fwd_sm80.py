@@ -168,9 +168,7 @@ class FlashAttentionForwardSm80:
             row_max_curr = gl.max(acc_S, axis=1)
             if self.config.IS_SPARSE:
                 # Determine skip condition
-                row_skip, is_skip = softmax_sched.score_skip(
-                    self.config, row_max_curr, row_max, row_sum
-                )
+                row_skip, is_skip = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
             else:
                 row_skip = None
                 is_skip: gl.constexpr = False

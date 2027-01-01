@@ -204,12 +204,7 @@ class FlashAttentionForwardSm90:
                 acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, n_block)
                 row_max_curr = gl.max(acc_S, axis=1)
                 if self.config.IS_SPARSE:
-                    row_skip, is_skip = softmax_sched.score_skip(
-                        self.config,
-                        row_max_curr,
-                        row_max,
-                        row_sum,
-                    )
+                    row_skip, is_skip = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
                 else:
                     # Apply online softmax
                     row_max, safe_max, row_scale = softmax_sched.update_row_scale(
@@ -234,12 +229,7 @@ class FlashAttentionForwardSm90:
                 acc_S = self.mask_sched.apply_mask(self.config, self.work, acc_S, n_block)
                 row_max_curr = gl.max(acc_S, axis=1)
                 if self.config.IS_SPARSE:
-                    row_skip, is_skip = softmax_sched.score_skip(
-                        self.config,
-                        row_max_curr,
-                        row_max,
-                        row_sum,
-                    )
+                    row_skip, is_skip = softmax_sched.score_skip(row_max_curr, row_max, row_sum)
                 else:
                     # Apply online softmax
                     row_max, safe_max, row_scale = softmax_sched.update_row_scale(
